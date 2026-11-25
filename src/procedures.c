@@ -214,6 +214,8 @@ void disconnectClient (int *client_fd, int cause) {
   if (*client_fd == -1) return;
   discard_send(*client_fd);
   clearOwnerAuth(*client_fd);
+  setFramed(*client_fd, false);
+  stopChunkQueue(*client_fd);
   client_count --;
   setClientState(*client_fd, STATE_NONE);
   handlePlayerDisconnect(*client_fd);
@@ -334,6 +336,70 @@ int givePlayerItem (PlayerData *player, uint16_t item, uint8_t count) {
 }
 
 // Sends the full sequence for spawning the player to the client
+/*
+ * Chunk loading queue. Instead of sending every new chunk at once (which
+ * took seconds over the tunnel, during which digs and movement weren't
+ * read), each player has a bitmask of which chunks in their view square
+ * the client has. The main loop sends one missing chunk at a time,
+ * nearest first, and handles incoming packets in between.
+ */
+#define VIEW_SIDE (2 * VIEW_DISTANCE + 1)
+static uint64_t chunk_loaded[MAX_PLAYERS];
+static uint8_t chunk_queue_active[MAX_PLAYERS];
+
+static int chunkBit (int i, int j) {
+  return (i + VIEW_DISTANCE) * VIEW_SIDE + (j + VIEW_DISTANCE);
+}
+
+// Moves the player's view center, keeping track of chunks still in view
+void recenterChunks (PlayerData *player, short new_x, short new_z) {
+  int p = player - player_data;
+  short old_x = player->visited_x[VISITED_HISTORY - 1];
+  short old_z = player->visited_z[VISITED_HISTORY - 1];
+  uint64_t old_mask = chunk_queue_active[p] ? chunk_loaded[p] : 0, new_mask = 0;
+  for (int i = -VIEW_DISTANCE; i <= VIEW_DISTANCE; i ++) {
+    for (int j = -VIEW_DISTANCE; j <= VIEW_DISTANCE; j ++) {
+      int oi = new_x + i - old_x, oj = new_z + j - old_z;
+      if (abs(oi) > VIEW_DISTANCE || abs(oj) > VIEW_DISTANCE) continue;
+      if (old_mask & (1ULL << chunkBit(oi, oj))) new_mask |= 1ULL << chunkBit(i, j);
+    }
+  }
+  chunk_loaded[p] = new_mask;
+  chunk_queue_active[p] = true;
+  player->visited_x[VISITED_HISTORY - 1] = new_x;
+  player->visited_z[VISITED_HISTORY - 1] = new_z;
+  sc_setCenterChunk(player->client_fd, new_x, new_z);
+}
+
+// Sends the nearest chunk the player is missing. Returns 1 if one was sent.
+int sendNextChunk (PlayerData *player) {
+  int p = player - player_data;
+  if (!chunk_queue_active[p]) return 0;
+  uint64_t all = (VIEW_SIDE * VIEW_SIDE == 64) ? ~0ULL : (1ULL << (VIEW_SIDE * VIEW_SIDE)) - 1;
+  if ((chunk_loaded[p] & all) == all) return 0;
+  short cx = player->visited_x[VISITED_HISTORY - 1];
+  short cz = player->visited_z[VISITED_HISTORY - 1];
+  for (int r = 0; r <= VIEW_DISTANCE; r ++) {
+    for (int i = -r; i <= r; i ++) {
+      for (int j = -r; j <= r; j ++) {
+        if (abs(i) != r && abs(j) != r) continue; // only this ring
+        int bit = chunkBit(i, j);
+        if (chunk_loaded[p] & (1ULL << bit)) continue;
+        chunk_loaded[p] |= 1ULL << bit;
+        sc_chunkDataAndUpdateLight(player->client_fd, cx + i, cz + j);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+void stopChunkQueue (int client_fd) {
+  for (int p = 0; p < MAX_PLAYERS; p ++) {
+    if (player_data[p].client_fd == client_fd) chunk_queue_active[p] = false;
+  }
+}
+
 void spawnPlayer (PlayerData *player) {
 
   // Player spawn coordinates, initialized to placeholders
@@ -389,24 +455,18 @@ void spawnPlayer (PlayerData *player) {
   // Indicate that we're about to send chunk data
   sc_setDefaultSpawnPosition(player->client_fd, 8, 80, 8);
   sc_startWaitingForChunks(player->client_fd);
-  sc_setCenterChunk(player->client_fd, _x, _z);
+  // Start with nothing loaded, send the chunk the player stands in right
+  // away (so they don't fall), and let the main loop send the rest.
+  int p = player - player_data;
+  chunk_queue_active[p] = false;
+  recenterChunks(player, _x, _z);
 
   task_yield(); // Check task timer between packets
 
-  // Send spawn chunk first
-  extern int64_t send_wait_us;
-  send_wait_us = 0;
   int64_t chunk_t0 = get_program_time();
-  sc_chunkDataAndUpdateLight(player->client_fd, _x, _z);
+  sendNextChunk(player);
   printf("[STATS] spawn chunk sent in %lld ms\n", (get_program_time() - chunk_t0) / 1000);
-  for (int i = -VIEW_DISTANCE; i <= VIEW_DISTANCE; i ++) {
-    for (int j = -VIEW_DISTANCE; j <= VIEW_DISTANCE; j ++) {
-      if (i == 0 && j == 0) continue;
-      sc_chunkDataAndUpdateLight(player->client_fd, _x + i, _z + j);
-    }
-  }
-  printf("[STATS] all spawn chunks sent in %lld ms (waiting on network: %lld ms)\n", (get_program_time() - chunk_t0) / 1000, send_wait_us / 1000);
-  // Re-teleport player after all chunks have been sent
+  // Re-teleport player now that the ground under them exists
   sc_synchronizePlayerPosition(player->client_fd, spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch);
 
   task_yield(); // Check task timer between packets

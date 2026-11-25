@@ -165,13 +165,101 @@ void discard_send (int client_fd) {
   if (send_buf_fd == client_fd) { send_buf_len = 0; send_buf_fd = -1; }
 }
 
-ssize_t send_all (int client_fd, const void *buf, ssize_t len) {
+static ssize_t send_buffered (int client_fd, const void *buf, ssize_t len) {
   if (send_buf_fd != client_fd || send_buf_len + len > SEND_BUF_LEN) flush_send();
   if (len >= SEND_BUF_LEN) return send_raw(client_fd, buf, len);
   memcpy(send_buf + send_buf_len, buf, len);
   send_buf_len += len;
   send_buf_fd = client_fd;
   return len;
+}
+
+/*
+ * Compression framing, used only on connections from Velocity.
+ * After Set Compression, every packet must be framed as
+ *   [length] [uncompressed length, 0 = not compressed] [data]
+ * Rather than touch the ~100 places that write packets, the outgoing
+ * byte stream is rewritten here: each packet's length prefix is parsed
+ * and replaced with (length + 1) followed by a 0 byte. Only the light
+ * data is actually compressed (see sendCompressedPacket).
+ */
+static struct {
+  int fd;            // -1 = unused slot
+  int remaining;     // bytes left in the current packet's body
+  uint32_t len_acc;  // length prefix being parsed
+  uint8_t len_shift;
+} framed[MAX_PLAYERS];
+static int framed_init = 0;
+
+static int framedSlot (int client_fd) {
+  if (!framed_init) {
+    for (int i = 0; i < MAX_PLAYERS; i ++) framed[i].fd = -1;
+    framed_init = 1;
+  }
+  for (int i = 0; i < MAX_PLAYERS; i ++) if (framed[i].fd == client_fd) return i;
+  return -1;
+}
+
+int isFramed (int client_fd) {
+  return client_fd != -1 && framedSlot(client_fd) != -1;
+}
+
+void setFramed (int client_fd, int on) {
+  int i = framedSlot(client_fd);
+  if (!on) { if (i != -1) framed[i].fd = -1; return; }
+  if (i == -1) i = framedSlot(-1);
+  if (i == -1) return;
+  framed[i].fd = client_fd;
+  framed[i].remaining = 0;
+  framed[i].len_acc = 0;
+  framed[i].len_shift = 0;
+}
+
+static void sendVarIntBuffered (int client_fd, uint32_t value) {
+  uint8_t tmp[5]; int n = 0;
+  while (value & ~0x7Fu) { tmp[n ++] = (value & 0x7F) | 0x80; value >>= 7; }
+  tmp[n ++] = value;
+  send_buffered(client_fd, tmp, n);
+}
+
+ssize_t send_all (int client_fd, const void *buf, ssize_t len) {
+  int slot = framed_init ? framedSlot(client_fd) : -1;
+  if (slot == -1) return send_buffered(client_fd, buf, len);
+  const uint8_t *p = buf;
+  ssize_t i = 0;
+  while (i < len) {
+    if (framed[slot].remaining > 0) {
+      ssize_t n = len - i;
+      if (n > framed[slot].remaining) n = framed[slot].remaining;
+      send_buffered(client_fd, p + i, n);
+      framed[slot].remaining -= n;
+      i += n;
+      continue;
+    }
+    // Parsing a packet length prefix
+    uint8_t b = p[i ++];
+    framed[slot].len_acc |= (uint32_t)(b & 0x7F) << framed[slot].len_shift;
+    framed[slot].len_shift += 7;
+    if (b & 0x80) continue;
+    uint32_t packet_len = framed[slot].len_acc;
+    framed[slot].len_acc = 0;
+    framed[slot].len_shift = 0;
+    sendVarIntBuffered(client_fd, packet_len + 1);
+    uint8_t zero = 0;
+    send_buffered(client_fd, &zero, 1);
+    framed[slot].remaining = packet_len;
+  }
+  return len;
+}
+
+// Sends an already zlib-compressed packet on a framed connection.
+// Must be called between packets, not in the middle of one.
+void sendCompressedPacket (int client_fd, const uint8_t *data, int data_len, int uncompressed_len) {
+  int n = 0; uint32_t v = uncompressed_len;
+  do { n ++; v >>= 7; } while (v);
+  sendVarIntBuffered(client_fd, n + data_len);
+  sendVarIntBuffered(client_fd, uncompressed_len);
+  send_buffered(client_fd, data, data_len);
 }
 
 void discard_all (int client_fd, size_t remaining, uint8_t require_first) {

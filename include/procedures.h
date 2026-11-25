@@ -20,6 +20,9 @@ void handlePlayerJoin (PlayerData* player);
 void disconnectClient (int *client_fd, int cause);
 int givePlayerItem (PlayerData *player, uint16_t item, uint8_t count);
 void spawnPlayer (PlayerData *player);
+void recenterChunks (PlayerData *player, short new_x, short new_z);
+int sendNextChunk (PlayerData *player);
+void stopChunkQueue (int client_fd);
 
 void broadcastPlayerMetadata (PlayerData *player);
 void broadcastMobMetadata (int client_fd, int entity_id);

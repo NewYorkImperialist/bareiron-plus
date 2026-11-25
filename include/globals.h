@@ -45,7 +45,12 @@
 // bareiron has no account verification, so anyone can join with any name.
 // Owners must also type "!op <password>" once per session.
 
-#define VIEW_DISTANCE 1
+// Connections from this address come through Velocity, which verifies
+// accounts (online mode), so owners from here are trusted without !op.
+// Direct LAN connections still need the password.
+#define TRUSTED_PROXY_IP "10.8.0.1"
+
+#define VIEW_DISTANCE 2
 
 // Time between server ticks in microseconds (default = 1s)
 #define TIME_BETWEEN_TICKS 1000000

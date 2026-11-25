@@ -330,18 +330,140 @@ int sc_setCenterChunk (int client_fd, int x, int y) {
 }
 
 // S->C Chunk Data and Update Light
+// True if this connection comes from Velocity (TRUSTED_PROXY_IP in globals.h)
+int isTrustedProxy (int client_fd) {
+  #ifdef TRUSTED_PROXY_IP
+    struct sockaddr_in peer;
+    socklen_t peer_len = sizeof(peer);
+    if (getpeername(client_fd, (struct sockaddr *)&peer, &peer_len) == 0 &&
+        peer.sin_family == AF_INET &&
+        peer.sin_addr.s_addr == inet_addr(TRUSTED_PROXY_IP)) return 1;
+  #endif
+  return 0;
+}
+
+/*
+ * Light data for one chunk: 18 sections of full sky light (36 KB of 0xFF),
+ * about half of every chunk. On Velocity connections it's sent as a
+ * zlib-compressed Update Light packet, which shrinks it to ~250 bytes.
+ * This is a tiny deflate encoder that only knows "literal" and "repeat
+ * the previous byte", which is all this data needs.
+ */
+typedef struct {
+  uint8_t *out; int pos;
+  uint32_t bits; int nbits;
+  uint32_t a, b; // Adler-32
+  int raw_len;
+} Deflater;
+
+static void deflBits (Deflater *d, uint32_t v, int n) {
+  d->bits |= v << d->nbits; d->nbits += n;
+  while (d->nbits >= 8) { d->out[d->pos ++] = d->bits & 0xFF; d->bits >>= 8; d->nbits -= 8; }
+}
+// Huffman codes are written most significant bit first
+static void deflCode (Deflater *d, uint32_t code, int n) {
+  uint32_t r = 0;
+  for (int i = 0; i < n; i ++) { r = (r << 1) | (code & 1); code >>= 1; }
+  deflBits(d, r, n);
+}
+// Fixed Huffman table (RFC 1951 3.2.6)
+static void deflSymbol (Deflater *d, int c) {
+  if (c < 144) deflCode(d, 0x30 + c, 8);
+  else if (c < 256) deflCode(d, 0x190 + c - 144, 9);
+  else if (c < 280) deflCode(d, c - 256, 7);
+  else deflCode(d, 0xC0 + c - 280, 8);
+}
+static void deflAdler (Deflater *d, uint8_t byte, int count) {
+  for (int i = 0; i < count; i ++) { d->a = (d->a + byte) % 65521; d->b = (d->b + d->a) % 65521; }
+  d->raw_len += count;
+}
+static void deflLiteral (Deflater *d, uint8_t byte) {
+  deflSymbol(d, byte); deflAdler(d, byte, 1);
+}
+static void deflLiterals (Deflater *d, const uint8_t *p, int n) {
+  for (int i = 0; i < n; i ++) deflLiteral(d, p[i]);
+}
+// Repeat the previous byte (which must equal `byte`) `count` more times
+static void deflRepeat (Deflater *d, uint8_t byte, int count) {
+  static const uint16_t base[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+  static const uint8_t extra[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+  while (count > 0) {
+    if (count < 3) { deflLiteral(d, byte); count --; continue; }
+    int len = count > 258 ? 258 : count;
+    if (count - len > 0 && count - len < 3) len = count - 3;
+    int code = 28;
+    while (base[code] > len) code --;
+    deflSymbol(d, 257 + code);
+    if (extra[code]) deflBits(d, len - base[code], extra[code]);
+    deflCode(d, 0, 5); // distance code 0 = distance 1
+    deflAdler(d, byte, len);
+    count -= len;
+  }
+}
+
+static int varIntBytes (uint8_t *buf, uint32_t value) {
+  int n = 0;
+  while (value & ~0x7Fu) { buf[n ++] = (value & 0x7F) | 0x80; value >>= 7; }
+  buf[n ++] = value;
+  return n;
+}
+
+// S->C Update Light, 18 sections of full sky light above the 8 dark bottom ones
+static void sc_updateLight (int client_fd, int _x, int _z) {
+  uint8_t head[32]; int h = 0;
+  head[h ++] = 0x2A;
+  h += varIntBytes(head + h, _x);
+  h += varIntBytes(head + h, _z);
+  uint64_t sky_mask = 0b11111111111111111100000000, dark_mask = 0b11111111;
+  head[h ++] = 1;
+  for (int i = 7; i >= 0; i --) head[h ++] = sky_mask >> (i * 8);
+  head[h ++] = 0; // block light mask
+  head[h ++] = 1;
+  for (int i = 7; i >= 0; i --) head[h ++] = dark_mask >> (i * 8);
+  head[h ++] = 0; // empty block light mask
+  head[h ++] = 18; // sky light array count
+
+  if (!isFramed(client_fd)) {
+    // Plain connection (LAN): send it uncompressed
+    writeVarInt(client_fd, h + (sizeVarInt(2048) + 2048) * 18 + 1);
+    send_all(client_fd, head, h);
+    for (int i = 0; i < 2048; i ++) chunk_section[i] = 0xFF;
+    for (int i = 0; i < 18; i ++) {
+      writeVarInt(client_fd, 2048);
+      send_all(client_fd, chunk_section, 2048);
+    }
+    writeVarInt(client_fd, 0); // no block light arrays
+    return;
+  }
+
+  Deflater d = { .out = chunk_section, .a = 1 };
+  d.out[d.pos ++] = 0x78; // zlib header
+  d.out[d.pos ++] = 0x01;
+  deflBits(&d, 1, 1); // final block
+  deflBits(&d, 1, 2); // fixed Huffman codes
+  deflLiterals(&d, head, h);
+  for (int i = 0; i < 18; i ++) {
+    const uint8_t len2048[2] = { 0x80, 0x10 };
+    deflLiterals(&d, len2048, 2);
+    deflLiteral(&d, 0xFF);
+    deflRepeat(&d, 0xFF, 2047);
+  }
+  deflLiteral(&d, 0); // no block light arrays
+  deflSymbol(&d, 256); // end of block
+  if (d.nbits) deflBits(&d, 0, 8 - d.nbits);
+  uint32_t adler = (d.b << 16) | d.a;
+  for (int i = 3; i >= 0; i --) d.out[d.pos ++] = adler >> (i * 8);
+  sendCompressedPacket(client_fd, d.out, d.pos, d.raw_len);
+}
+
 int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
 
   // Find which of the 20 terrain sections are pure air (entirely above the
   // ground + trees, with no player changes). Those are sent as a tiny
   // 6-byte "all air" section instead of ~4.7 KB of block data each.
   int x0 = _x * 16, z0 = _z * 16;
-  int max_height = 64;
-  for (int i = 0; i < 16; i ++)
-    for (int j = 0; j < 16; j ++) {
-      uint8_t h = getHeightAt(x0 + i, z0 + j);
-      if (h > max_height) max_height = h;
-    }
+  // Same column data buildChunkSection uses, so both agree on what's air
+  int max_height = prepareChunkColumn(x0, z0);
   uint32_t air_sections = 0;
   int air_count = 0;
   for (int i = 0; i < 20; i ++) {
@@ -358,7 +480,8 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
   }
 
   const int chunk_data_size = (4101 + sizeVarInt(256) + sizeof(network_block_palette)) * (20 - air_count) + 6 * (12 + air_count);
-  const int light_data_size = 14 + (sizeVarInt(2048) + 2048) * 26;
+  // 18 lit sections sent as arrays; the 8 dark bottom ones are flagged empty
+  const int light_data_size = 6; // all-empty light, see sc_updateLight
 
   writeVarInt(client_fd, 11 + sizeVarInt(chunk_data_size) + chunk_data_size + light_data_size);
   writeByte(client_fd, 0x27);
@@ -424,27 +547,16 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
 
   writeVarInt(client_fd, 0); // omit block entities
 
-  // light data
-  writeVarInt(client_fd, 1);
-  writeUint64(client_fd, 0b11111111111111111111111111);
-  writeVarInt(client_fd, 0);
-  writeVarInt(client_fd, 0);
-  writeVarInt(client_fd, 0);
-
-  // sky light array
-  writeVarInt(client_fd, 26);
-  for (int i = 0; i < 2048; i ++) chunk_section[i] = 0xFF;
-  for (int i = 2048; i < 4096; i ++) chunk_section[i] = 0;
-  for (int i = 0; i < 8; i ++) {
-    writeVarInt(client_fd, 2048);
-    send_all(client_fd, chunk_section + 2048, 2048);
-  }
-  for (int i = 0; i < 18; i ++) {
-    writeVarInt(client_fd, 2048);
-    send_all(client_fd, chunk_section, 2048);
-  }
+  // Light is sent right after, in its own (compressible) Update Light packet
+  writeVarInt(client_fd, 0); // sky light mask
+  writeVarInt(client_fd, 0); // block light mask
+  writeVarInt(client_fd, 0); // empty sky light mask
+  writeVarInt(client_fd, 0); // empty block light mask
+  writeVarInt(client_fd, 0); // sky light arrays
   // don't send block light
   writeVarInt(client_fd, 0);
+
+  sc_updateLight(client_fd, _x, _z);
 
   // Sending block updates changes light prediciton on the client.
   // Light-emitting blocks are omitted from chunk data so that they can
@@ -1162,7 +1274,9 @@ void clearOwnerAuth (int client_fd) {
 }
 static int isOwnerAuthed (int client_fd) {
   for (int i = 0; i < MAX_PLAYERS; i ++) if (owner_fds[i] == client_fd) return 1;
-  return 0;
+  // Velocity (online mode) has already verified the account with Microsoft,
+  // so owners connecting through it don't need the password.
+  return isTrustedProxy(client_fd);
 }
 
 #define isOwner(name) nameInList(OWNER_NAMES, name)

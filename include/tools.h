@@ -18,6 +18,10 @@ ssize_t send_all (int client_fd, const void *buf, ssize_t len);
 void flush_send ();
 void discard_send (int client_fd);
 void clearOwnerAuth (int client_fd);
+int isFramed (int client_fd);
+void setFramed (int client_fd, int on);
+void sendCompressedPacket (int client_fd, const uint8_t *data, int data_len, int uncompressed_len);
+int isTrustedProxy (int client_fd);
 int nameInList (const char *list, const char *name);
 void discard_all (int client_fd, size_t remaining, uint8_t require_first);
 

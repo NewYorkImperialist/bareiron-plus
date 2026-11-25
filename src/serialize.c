@@ -5,10 +5,60 @@
 #ifdef ESP_PLATFORM
   #include "esp_littlefs.h"
   #define FILE_PATH "/littlefs/world.bin"
+  #define LOG_PATH "/littlefs/world.log"
 #else
   #include <stdio.h>
   #define FILE_PATH "world.bin"
+  #define LOG_PATH "world.log"
 #endif
+
+/*
+ * Block changes are appended to a small journal file (world.log) instead of
+ * being written into the middle of world.bin. LittleFS handles appends
+ * cheaply, but editing the middle of a large file can rewrite everything
+ * after that point, which made every mined block take a long time to save
+ * (and wore out the flash). On boot, and when the journal gets big, it's
+ * folded back into world.bin.
+ */
+typedef struct {
+  uint16_t index;
+  BlockChange change;
+} __attribute__((packed)) JournalEntry;
+
+#define JOURNAL_COMPACT_ENTRIES 8192
+
+static FILE *journal = NULL;
+static int journal_entries = 0;
+static int journal_dirty = 0;
+
+// Rewrites the block changes section of world.bin and empties the journal
+static int compactJournal () {
+  if (journal) { fclose(journal); journal = NULL; }
+  FILE *file = fopen(FILE_PATH, "r+b");
+  if (!file) { perror("Failed to open world.bin for compaction"); return 1; }
+  size_t written = fwrite(block_changes, 1, sizeof(block_changes), file);
+  fclose(file);
+  if (written != sizeof(block_changes)) { perror("Failed to compact world.bin"); return 1; }
+  journal = fopen(LOG_PATH, "wb");
+  journal_entries = 0;
+  journal_dirty = 0;
+  return journal == NULL;
+}
+
+// Applies journal entries left over from the previous run
+static void replayJournal () {
+  FILE *log = fopen(LOG_PATH, "rb");
+  if (!log) return;
+  JournalEntry entry;
+  int replayed = 0;
+  while (fread(&entry, sizeof(entry), 1, log) == 1) {
+    if (entry.index >= MAX_BLOCK_CHANGES) continue;
+    block_changes[entry.index] = entry.change;
+    replayed ++;
+  }
+  fclose(log);
+  printf("Replayed %d block changes from the journal\n", replayed);
+}
 
 #include "tools.h"
 #include "registries.h"
@@ -48,6 +98,8 @@ int initSerializer () {
       fclose(file);
       return 1;
     }
+    // Apply changes saved to the journal since world.bin was last compacted
+    replayJournal();
     // Find the index of the last occupied entry to recover block_changes_count
     for (int i = 0; i < MAX_BLOCK_CHANGES; i ++) {
       if (block_changes[i].block == 0xFF) continue;
@@ -113,35 +165,33 @@ int initSerializer () {
 
   }
 
+  // Fold any journal into world.bin and start a fresh, empty one
+  if (compactJournal()) {
+    perror("Failed to open the block change journal. Aborting.");
+    return 1;
+  }
+
   return 0;
 }
 
 // Writes a range of block change entries to disk
 void writeBlockChangesToDisk (int from, int to) {
 
-  // Try to open the file in rw (without overwriting)
-  FILE *file = fopen(FILE_PATH, "r+b");
-  if (!file) {
-    perror("Failed to open \"world.bin\". Block updates have been dropped.");
+  if (!journal) {
+    perror("Block change journal isn't open. Block updates have been dropped.");
     return;
   }
 
-  for (int i = from; i <= to; i ++) {
-    // Seek to relevant offset in file
-    if (fseek(file, i * sizeof(BlockChange), SEEK_SET) != 0) {
-      fclose(file);
-      perror("Failed to seek in \"world.bin\". Block updates have been dropped.");
+  for (int i = from; i <= to && i < MAX_BLOCK_CHANGES; i ++) {
+    JournalEntry entry = { .index = (uint16_t)i, .change = block_changes[i] };
+    if (fwrite(&entry, sizeof(entry), 1, journal) != 1) {
+      perror("Failed to append to the block change journal. Block updates have been dropped.");
       return;
     }
-    // Write block change entry to file
-    if (fwrite(&block_changes[i], 1, sizeof(BlockChange), file) != sizeof(BlockChange)) {
-      fclose(file);
-      perror("Failed to write to \"world.bin\". Block updates have been dropped.");
-      return;
-    }
+    journal_entries ++;
   }
-
-  fclose(file);
+  // Flushed to flash by writeDataToDiskOnInterval, at most once per tick
+  journal_dirty = 1;
 }
 
 // Writes all player data to disk
@@ -172,6 +222,15 @@ void writePlayerDataToDisk () {
 
 // Writes data queued for interval writes, but only if enough time has passed
 void writeDataToDiskOnInterval () {
+
+  // Push journaled block changes to flash (cheap: it's an append)
+  if (journal_dirty && journal) {
+    fflush(journal);
+    fsync(fileno(journal)); // commit to flash, not just the file cache
+    journal_dirty = 0;
+  }
+  // Fold a large journal back into world.bin
+  if (journal_entries >= JOURNAL_COMPACT_ENTRIES) compactJournal();
 
   // Skip this write if enough time hasn't passed since the last one
   if (get_program_time() - last_disk_sync_time < DISK_SYNC_INTERVAL) return;

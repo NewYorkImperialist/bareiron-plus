@@ -13,6 +13,7 @@
   #include "freertos/task.h"
   #include "nvs_flash.h"
   #include "esp_wifi.h"
+  #include "esp_heap_caps.h"
   #include "esp_event.h"
   #include "esp_timer.h"
   #include "esp_system.h"
@@ -26,6 +27,7 @@
   #else
     #include <sys/socket.h>
     #include <netinet/in.h>
+    #include <netinet/tcp.h>
     #include <arpa/inet.h>
   #endif
   #include <unistd.h>
@@ -101,6 +103,15 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         if (reservePlayerData(client_fd, uuid, name)) {
           recv_count = 0;
           return;
+        }
+        if (isTrustedProxy(client_fd)) {
+          // S->C Set Compression. Only Velocity gets this: it lets us send
+          // light data compressed. The threshold is above every packet the
+          // proxy sends us, so incoming packets are never actually compressed.
+          writeVarInt(client_fd, 1 + sizeVarInt(32768));
+          writeVarInt(client_fd, 0x03);
+          writeVarInt(client_fd, 32768);
+          setFramed(client_fd, true);
         }
         if (sc_loginSuccess(client_fd, uuid, name)) break;
       } else if (state == STATE_CONFIGURATION) {
@@ -349,23 +360,16 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         // Exit early if no chunk borders were crossed
         if (dx == 0 && dz == 0) break;
 
-        // Check if the player has recently been in this chunk
-        int found = false;
-        for (int i = 0; i < VISITED_HISTORY; i ++) {
-          if (player->visited_x[i] == _x && player->visited_z[i] == _z) {
-            found = true;
-            break;
-          }
-        }
-        if (found) break;
-
-        // Update player's recently visited chunks
-        for (int i = 0; i < VISITED_HISTORY - 1; i ++) {
-          player->visited_x[i] = player->visited_x[i + 1];
-          player->visited_z[i] = player->visited_z[i + 1];
-        }
-        player->visited_x[VISITED_HISTORY - 1] = _x;
-        player->visited_z[VISITED_HISTORY - 1] = _z;
+        // The last chunk we centered this player's view on. The client drops
+        // chunks outside the view square around that center, so we always
+        // re-center and send every chunk that wasn't in the old square.
+        // (The old code skipped "recently visited" chunks without re-centering,
+        // which left holes when walking back and forth.)
+        int old_x = player->visited_x[VISITED_HISTORY - 1];
+        int old_z = player->visited_z[VISITED_HISTORY - 1];
+        if (old_x == _x && old_z == _z) break;
+        // Missing chunks are then sent one at a time by the main loop
+        recenterChunks(player, _x, _z);
 
         uint32_t r = fast_rand();
         // One in every 4 new chunks spawns a mob
@@ -406,41 +410,7 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
           }
         }
 
-        int count = 0;
-        #ifdef DEV_LOG_CHUNK_GENERATION
-          printf("Sending new chunks (%d, %d)\n", _x, _z);
-          clock_t start, end;
-          start = clock();
-        #endif
 
-        sc_setCenterChunk(client_fd, _x, _z);
-
-        while (dx != 0) {
-          sc_chunkDataAndUpdateLight(client_fd, _x + dx * VIEW_DISTANCE, _z);
-          count ++;
-          for (int i = 1; i <= VIEW_DISTANCE; i ++) {
-            sc_chunkDataAndUpdateLight(client_fd, _x + dx * VIEW_DISTANCE, _z - i);
-            sc_chunkDataAndUpdateLight(client_fd, _x + dx * VIEW_DISTANCE, _z + i);
-            count += 2;
-          }
-          dx += dx > 0 ? -1 : 1;
-        }
-        while (dz != 0) {
-          sc_chunkDataAndUpdateLight(client_fd, _x, _z + dz * VIEW_DISTANCE);
-          count ++;
-          for (int i = 1; i <= VIEW_DISTANCE; i ++) {
-            sc_chunkDataAndUpdateLight(client_fd, _x - i, _z + dz * VIEW_DISTANCE);
-            sc_chunkDataAndUpdateLight(client_fd, _x + i, _z + dz * VIEW_DISTANCE);
-            count += 2;
-          }
-          dz += dz > 0 ? -1 : 1;
-        }
-
-        #ifdef DEV_LOG_CHUNK_GENERATION
-          end = clock();
-          double total_ms = (double)(end - start) / CLOCKS_PER_SEC * 1000;
-          printf("Generated %d chunks in %.0f ms (%.2f ms per chunk)\n", count, total_ms, total_ms / (double)count);
-        #endif
 
       }
       break;
@@ -628,6 +598,10 @@ int main () {
         int flags = fcntl(clients[i], F_GETFL, 0);
         fcntl(clients[i], F_SETFL, flags | O_NONBLOCK);
       #endif
+        // Send small packets (item pickups, block updates) immediately.
+        // Outgoing data is already batched in send_all, so Nagle only adds delay.
+        int nodelay = 1;
+        setsockopt(clients[i], IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
         client_count ++;
       }
       break;
@@ -650,9 +624,14 @@ int main () {
       if (tick_us > tick_max) tick_max = tick_us;
       if (last_tick_time - stat_time > 5000000) {
         stat_time = last_tick_time;
-        printf("[STATS] players=%d heap=%u minheap=%u tick_max_ms=%lld blocks=%d/%d\n",
+        extern volatile uint32_t wg_tx_ok, wg_tx_fail, wg_tx_nomem;
+        wifi_ap_record_t ap; int rssi = 0;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) rssi = ap.rssi;
+        printf("[STATS] players=%d heap=%u minheap=%u largest=%u tick_max_ms=%lld blocks=%d/%d rssi=%d wg_ok=%lu wg_fail=%lu wg_nomem=%lu\n",
           client_count, (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
-          tick_max / 1000, block_changes_count, MAX_BLOCK_CHANGES);
+          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+          tick_max / 1000, block_changes_count, MAX_BLOCK_CHANGES, rssi,
+          (unsigned long)wg_tx_ok, (unsigned long)wg_tx_fail, (unsigned long)wg_tx_nomem);
         tick_max = 0;
       }
       #endif
@@ -660,6 +639,18 @@ int main () {
 
     // Handle this individual client
     int client_fd = clients[client_index];
+
+    // Queued chunk loading (see sendNextChunk): send a chunk whenever this
+    // client has no input waiting, and at least every 250 ms regardless,
+    // so terrain keeps arriving while digs and movement stay responsive.
+    static int64_t last_chunk_time = 0;
+    PlayerData *queue_player = NULL;
+    if (client_fd != -1 && getClientState(client_fd) == STATE_PLAY) {
+      if (getPlayerData(client_fd, &queue_player)) queue_player = NULL;
+    }
+    if (queue_player && get_program_time() - last_chunk_time > 250000) {
+      if (sendNextChunk(queue_player)) last_chunk_time = get_program_time();
+    }
 
     // Check if at least 2 bytes are available for reading
     #ifdef _WIN32
@@ -682,6 +673,8 @@ int main () {
     if (recv_count < 2) {
       if (recv_count == 0 || (recv_count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
         disconnectClient(&clients[client_index], 1);
+      } else if (queue_player && sendNextChunk(queue_player)) {
+        last_chunk_time = get_program_time();
       }
       continue;
     }
@@ -728,6 +721,16 @@ int main () {
     if (length == VARNUM_ERROR) {
       disconnectClient(&clients[client_index], 2);
       continue;
+    }
+    // On compressed connections, skip the "uncompressed length" field,
+    // which is always 0 here (see Set Compression above)
+    if (isFramed(client_fd)) {
+      int data_length = readVarInt(client_fd);
+      if (data_length != 0) {
+        disconnectClient(&clients[client_index], 8);
+        continue;
+      }
+      length -= 1;
     }
     // Read packet ID
     int packet_id = readVarInt(client_fd);
@@ -779,11 +782,17 @@ static wireguard_config_t wg_config = ESP_WIREGUARD_CONFIG_DEFAULT();
 static wireguard_ctx_t wg_ctx = { 0 };
 
 static void wireguard_start () {
-  esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+  esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(3,
+    ESP_SNTP_SERVER_LIST("time.cloudflare.com", "time.google.com", "pool.ntp.org"));
   esp_netif_sntp_init(&sntp_config);
-  if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000)) != ESP_OK) {
-    printf("WireGuard: SNTP time sync timed out, handshake may be rejected\n");
+  // Wait up to a minute. If it still hasn't synced, start anyway: SNTP keeps
+  // retrying in the background, and handshakes succeed once the clock is set.
+  int synced = false;
+  for (int attempt = 0; attempt < 4 && !synced; attempt ++) {
+    synced = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000)) == ESP_OK;
+    if (!synced) printf("WireGuard: waiting for time sync (%d/4)...\n", attempt + 1);
   }
+  if (!synced) printf("WireGuard: no time sync yet, tunnel will connect once it syncs\n");
 
   wg_config.private_key = WG_PRIVATE_KEY;
   wg_config.public_key = WG_PEER_PUBLIC_KEY;
@@ -811,7 +820,8 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
       static int wg_started = false;
       if (!wg_started) { wg_started = true; wireguard_start(); }
     #endif
-    xTaskCreate(bareiron_main, "bareiron", 4096, NULL, 5, NULL);
+    // Run the game on core 1; WiFi, lwIP and WireGuard encryption use core 0
+    xTaskCreatePinnedToCore(bareiron_main, "bareiron", 4096, NULL, 5, NULL, 1);
   }
 }
 

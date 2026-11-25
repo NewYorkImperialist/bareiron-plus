@@ -396,9 +396,14 @@ ChunkAnchor chunk_anchors[(16 / CHUNK_SIZE + 1) * (16 / CHUNK_SIZE + 1)];
 ChunkFeature chunk_features[256 / (CHUNK_SIZE * CHUNK_SIZE)];
 uint8_t chunk_section_height[16][16];
 
-// Builds a 16x16x16 chunk of blocks and writes it to `chunk_section`
-// Returns the biome at the origin corner of the chunk
-uint8_t buildChunkSection (int cx, int cy, int cz) {
+// Computes the per-column data (anchors, features, terrain heights) for
+// the 16x16 chunk column at block coordinates cx, cz. It's the same for all
+// 20 sections of a column, so it's cached and only recomputed when the
+// column changes. Returns the highest terrain point in the column.
+static int cached_cx = 0x7FFFFFFF, cached_cz = 0x7FFFFFFF, cached_max_height = 64;
+int prepareChunkColumn (int cx, int cz) {
+
+  if (cx == cached_cx && cz == cached_cz) return cached_max_height;
 
   // Precompute hashes, anchors and features for each relevant minichunk
   int anchor_index = 0, feature_index = 0;
@@ -422,23 +427,35 @@ uint8_t buildChunkSection (int cx, int cy, int cz) {
     }
   }
 
-  // Precompute terrain height for entire chunk section
+  // Precompute terrain height for the entire column
+  int max_height = 64;
   for (int i = 0; i < 16; i ++) {
     for (int j = 0; j < 16; j ++) {
       anchor_index = (j / CHUNK_SIZE) + (i / CHUNK_SIZE) * (16 / CHUNK_SIZE + 1);
       ChunkAnchor *anchor_ptr = chunk_anchors + anchor_index;
-      chunk_section_height[j][i] = getHeightAtFromAnchors(j % CHUNK_SIZE, i % CHUNK_SIZE, anchor_ptr);
+      uint8_t h = getHeightAtFromAnchors(j % CHUNK_SIZE, i % CHUNK_SIZE, anchor_ptr);
+      chunk_section_height[j][i] = h;
+      if (h > max_height) max_height = h;
     }
   }
+
+  cached_cx = cx;
+  cached_cz = cz;
+  cached_max_height = max_height;
+  return max_height;
+}
+
+// Builds a 16x16x16 chunk of blocks and writes it to `chunk_section`
+// Returns the biome at the origin corner of the chunk
+uint8_t buildChunkSection (int cx, int cy, int cz) {
+
+  int anchor_index, feature_index;
+  int max_height = prepareChunkColumn(cx, cz);
 
   // Skip generation for sections entirely above the terrain. Nothing
   // generates higher than ~7 blocks over the surface (trees) or above
   // sea level (64), so those sections are pure air. Most of a chunk's
   // 20 sections are like this, so this skips most of the work.
-  int max_height = 64;
-  for (int i = 0; i < 16; i ++)
-    for (int j = 0; j < 16; j ++)
-      if (chunk_section_height[j][i] > max_height) max_height = chunk_section_height[j][i];
   if (cy > max_height + 8) memset(chunk_section, B_air, 4096);
   else
   // Generate 4096 blocks in one buffer to reduce overhead
