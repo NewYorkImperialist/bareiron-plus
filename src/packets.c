@@ -5,6 +5,7 @@
   #include "lwip/sockets.h"
   #include "lwip/netdb.h"
   #include "esp_task_wdt.h"
+  #include "esp_system.h"
 #else
   #ifdef _WIN32
     #include <winsock2.h>
@@ -331,7 +332,32 @@ int sc_setCenterChunk (int client_fd, int x, int y) {
 // S->C Chunk Data and Update Light
 int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
 
-  const int chunk_data_size = (4101 + sizeVarInt(256) + sizeof(network_block_palette)) * 20 + 6 * 12;
+  // Find which of the 20 terrain sections are pure air (entirely above the
+  // ground + trees, with no player changes). Those are sent as a tiny
+  // 6-byte "all air" section instead of ~4.7 KB of block data each.
+  int x0 = _x * 16, z0 = _z * 16;
+  int max_height = 64;
+  for (int i = 0; i < 16; i ++)
+    for (int j = 0; j < 16; j ++) {
+      uint8_t h = getHeightAt(x0 + i, z0 + j);
+      if (h > max_height) max_height = h;
+    }
+  uint32_t air_sections = 0;
+  int air_count = 0;
+  for (int i = 0; i < 20; i ++) {
+    int cy = i * 16;
+    if (cy <= max_height + 8) continue;
+    int changed = 0;
+    for (int b = 0; b < block_changes_count; b ++) {
+      if (block_changes[b].block == 0xFF) continue;
+      if (block_changes[b].x >= x0 && block_changes[b].x < x0 + 16 &&
+          block_changes[b].y >= cy && block_changes[b].y < cy + 16 &&
+          block_changes[b].z >= z0 && block_changes[b].z < z0 + 16) { changed = 1; break; }
+    }
+    if (!changed) { air_sections |= 1u << i; air_count ++; }
+  }
+
+  const int chunk_data_size = (4101 + sizeVarInt(256) + sizeof(network_block_palette)) * (20 - air_count) + 6 * (12 + air_count);
   const int light_data_size = 14 + (sizeVarInt(2048) + 2048) * 26;
 
   writeVarInt(client_fd, 11 + sizeVarInt(chunk_data_size) + chunk_data_size + light_data_size);
@@ -358,8 +384,17 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
   task_yield();
 
   // send chunk sections
+  uint8_t last_biome = 0;
   for (int i = 0; i < 20; i ++) {
     y = i * 16;
+    if (air_sections & (1u << i)) {
+      writeUint16(client_fd, 0); // no non-air blocks
+      writeByte(client_fd, 0); // single-value palette
+      writeVarInt(client_fd, 0); // air
+      writeByte(client_fd, 0); // biome bits
+      writeByte(client_fd, last_biome); // biome palette
+      continue;
+    }
     writeUint16(client_fd, 4096); // block count
     writeByte(client_fd, 8); // bits per entry
     writeVarInt(client_fd, 256); // block palette length
@@ -367,6 +402,7 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
     send_all(client_fd, network_block_palette, sizeof(network_block_palette));
     // chunk section buffer
     uint8_t biome = buildChunkSection(x, y, z);
+    last_biome = biome;
     send_all(client_fd, chunk_section, 4096);
     // biome data
     writeByte(client_fd, 0); // bits per entry
@@ -1119,6 +1155,18 @@ int sc_systemChat (int client_fd, char* message, uint16_t len) {
 }
 
 // C->S Chat Message
+// Connections that have entered the owner password this session
+static int owner_fds[MAX_PLAYERS] = { [0 ... MAX_PLAYERS - 1] = -1 };
+void clearOwnerAuth (int client_fd) {
+  for (int i = 0; i < MAX_PLAYERS; i ++) if (owner_fds[i] == client_fd) owner_fds[i] = -1;
+}
+static int isOwnerAuthed (int client_fd) {
+  for (int i = 0; i < MAX_PLAYERS; i ++) if (owner_fds[i] == client_fd) return 1;
+  return 0;
+}
+
+#define isOwner(name) nameInList(OWNER_NAMES, name)
+
 int cs_chat (int client_fd) {
 
   // To be safe, cap messages to 32 bytes before the buffer length
@@ -1201,10 +1249,120 @@ int cs_chat (int client_fd) {
     goto cleanup;
   }
 
+  // Anyone: get unstuck. !spawn returns to world spawn, !reload resends
+  // the chunks around you. Both rerun the normal spawn sequence.
+  if (!strncmp((char *)recv_buffer, "!spawn", 6) || !strncmp((char *)recv_buffer, "!reload", 7)) {
+    if (recv_buffer[1] == 's') {
+      player->x = 8;
+      player->z = 8;
+      player->y = getHeightAt(8, 8) + 1;
+    }
+    spawnPlayer(player);
+    goto cleanup;
+  }
+
+  // Owner login: right name and right password
+  if (!strncmp((char *)recv_buffer, "!op ", 4) && isOwner(player->name)) {
+    if (!strcmp((char *)recv_buffer + 4, OWNER_PASSWORD)) {
+      clearOwnerAuth(client_fd);
+      for (int i = 0; i < MAX_PLAYERS; i ++) if (owner_fds[i] == -1) { owner_fds[i] = client_fd; break; }
+      sc_systemChat(client_fd, "§aOwner commands unlocked. Type !help", 38);
+    } else {
+      printf("Wrong owner password attempt from %s\n", player->name);
+      sc_systemChat(client_fd, "§7Unknown command", 18);
+    }
+    goto cleanup;
+  }
+
+  // Owner-only admin commands (see OWNER_NAMES in globals.h)
+  if (isOwner(player->name) && isOwnerAuthed(client_fd)) {
+    char *cmd = (char *)recv_buffer;
+    char reply[96];
+
+    if (!strncmp(cmd, "!heal", 5)) {
+      player->health = 20; player->hunger = 20; player->saturation = 2500;
+      sc_setHealth(client_fd, player->health, player->hunger, player->saturation);
+      sc_systemChat(client_fd, "§aHealed", 9);
+      goto cleanup;
+    }
+    if (!strncmp(cmd, "!day", 4) || !strncmp(cmd, "!night", 6)) {
+      world_time = cmd[1] == 'd' ? 1000 : 13000;
+      for (int i = 0; i < MAX_PLAYERS; i ++) {
+        if (player_data[i].client_fd == -1) continue;
+        sc_updateTime(player_data[i].client_fd, world_time);
+      }
+      goto cleanup;
+    }
+    if (!strncmp(cmd, "!fly", 4)) {
+      // All player flag bits are taken, so track flight separately
+      static uint8_t flying[MAX_PLAYERS];
+      int idx = player - player_data;
+      flying[idx] = !flying[idx];
+      // 0x04 = allow flying, 0x01 = invulnerable
+      sc_playerAbilities(client_fd, flying[idx] ? 0x05 : 0x00);
+      if (flying[idx]) sc_systemChat(client_fd, "§aFlight on (double-tap space)", 31);
+      else sc_systemChat(client_fd, "§aFlight off", 13);
+      goto cleanup;
+    }
+    if (!strncmp(cmd, "!kit", 4)) {
+      givePlayerItem(player, I_diamond_sword, 1);
+      givePlayerItem(player, I_diamond_pickaxe, 1);
+      givePlayerItem(player, I_cooked_beef, 32);
+      givePlayerItem(player, I_oak_planks, 64);
+      givePlayerItem(player, I_torch, 32);
+      sc_systemChat(client_fd, "§aKit given", 12);
+      goto cleanup;
+    }
+    if (!strncmp(cmd, "!give ", 6)) {
+      int id = 0, count = 1;
+      sscanf(cmd + 6, "%d %d", &id, &count);
+      if (count < 1) count = 1;
+      if (count > 64) count = 64;
+      if (id <= 0) { sc_systemChat(client_fd, "§7Usage: !give <item id> [count]", 33); goto cleanup; }
+      givePlayerItem(player, id, count);
+      int n = snprintf(reply, sizeof(reply), "§aGave %d of item %d", count, id);
+      sc_systemChat(client_fd, reply, n);
+      goto cleanup;
+    }
+    if (!strncmp(cmd, "!tp ", 4) || !strncmp(cmd, "!kick ", 6)) {
+      int start = cmd[1] == 't' ? 4 : 6, end = start;
+      while (cmd[end] != ' ' && cmd[end] != '\0' && end < start + 16) end ++;
+      PlayerData *target = getPlayerByName(start, end, recv_buffer);
+      if (target == NULL) { sc_systemChat(client_fd, "Player not found", 16); goto cleanup; }
+      if (cmd[1] == 't') {
+        sc_synchronizePlayerPosition(client_fd, target->x + 0.5, target->y, target->z + 0.5, player->yaw * 180.0f / 127.0f, 0);
+      } else {
+        // The main loop sees the closed connection and cleans up normally
+        shutdown(target->client_fd, SHUT_RDWR);
+      }
+      goto cleanup;
+    }
+    if (!strncmp(cmd, "!stats", 6)) {
+      #ifdef ESP_PLATFORM
+      int n = snprintf(reply, sizeof(reply), "§7players=%d heap=%u blocks=%d/%d",
+        client_count, (unsigned)esp_get_free_heap_size(), block_changes_count, MAX_BLOCK_CHANGES);
+      #else
+      int n = snprintf(reply, sizeof(reply), "§7players=%d blocks=%d/%d", client_count, block_changes_count, MAX_BLOCK_CHANGES);
+      #endif
+      sc_systemChat(client_fd, reply, n);
+      goto cleanup;
+    }
+    if (!strncmp(cmd, "!help", 5)) {
+      const char owner_help[] = "§7Owner commands:\n"
+      "  !heal  !fly  !kit  !day  !night  !stats\n"
+      "  !give <item id> [count]  (e.g. 862 = diamond)\n"
+      "  !tp <player>  !kick <player>\n"
+      "  !msg <player> <message>";
+      sc_systemChat(client_fd, (char *)owner_help, (uint16_t)sizeof(owner_help) - 1);
+      goto cleanup;
+    }
+  }
+
   if (!strncmp((char *)recv_buffer, "!help", 5)) {
     // Send command guide
     const char help_msg[] = "§7Commands:\n"
     "  !msg <player> <message> - Send a private message\n"
+    "  !spawn - Go back to spawn   !reload - Reload chunks around you\n"
     "  !help - Show this help message";
     sc_systemChat(client_fd, (char *)help_msg, (uint16_t)sizeof(help_msg) - 1);
     goto cleanup;

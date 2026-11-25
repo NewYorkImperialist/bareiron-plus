@@ -431,6 +431,16 @@ uint8_t buildChunkSection (int cx, int cy, int cz) {
     }
   }
 
+  // Skip generation for sections entirely above the terrain. Nothing
+  // generates higher than ~7 blocks over the surface (trees) or above
+  // sea level (64), so those sections are pure air. Most of a chunk's
+  // 20 sections are like this, so this skips most of the work.
+  int max_height = 64;
+  for (int i = 0; i < 16; i ++)
+    for (int j = 0; j < 16; j ++)
+      if (chunk_section_height[j][i] > max_height) max_height = chunk_section_height[j][i];
+  if (cy > max_height + 8) memset(chunk_section, B_air, 4096);
+  else
   // Generate 4096 blocks in one buffer to reduce overhead
   for (int j = 0; j < 4096; j += 8) {
     // These values don't change in the lower array,

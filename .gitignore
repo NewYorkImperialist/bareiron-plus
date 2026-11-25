@@ -5,3 +5,9 @@ bareiron.exe
 src/registries.c
 include/registries.h
 *.bin
+
+# Local secrets and build output
+include/secrets.h
+.pio
+managed_components
+sdkconfig.esp32dev

@@ -15,6 +15,7 @@
   #include "esp_wifi.h"
   #include "esp_event.h"
   #include "esp_timer.h"
+  #include "esp_system.h"
   #include "lwip/sockets.h"
   #include "lwip/netdb.h"
 #else
@@ -81,6 +82,22 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         uint8_t uuid[16];
         char name[16];
         if (cs_loginStart(client_fd, uuid, name)) break;
+        #ifdef WHITELIST
+        if (!nameInList(WHITELIST, name)) {
+          printf("Rejected %s: not on whitelist\n", name);
+          // S->C Login Disconnect, reason as a JSON text component
+          const char reason[] = "{\"text\":\"You are not whitelisted on this server.\"}";
+          writeVarInt(client_fd, 1 + sizeVarInt(sizeof(reason) - 1) + sizeof(reason) - 1);
+          writeVarInt(client_fd, 0x00);
+          writeVarInt(client_fd, sizeof(reason) - 1);
+          send_all(client_fd, reason, sizeof(reason) - 1);
+          flush_send();
+          // The main loop sees the closed connection and cleans up
+          shutdown(client_fd, SHUT_RDWR);
+          recv_count = 0;
+          return;
+        }
+        #endif
         if (reservePlayerData(client_fd, uuid, name)) {
           recv_count = 0;
           return;
@@ -592,6 +609,8 @@ int main () {
    * client connection.
    */
   while (true) {
+    // Send whatever the previous iteration queued up
+    flush_send();
     // Check if it's time to yield to the idle task
     task_yield();
 
@@ -622,8 +641,21 @@ int main () {
     // Handle periodic events (server ticks)
     int64_t time_since_last_tick = get_program_time() - last_tick_time;
     if (time_since_last_tick > TIME_BETWEEN_TICKS) {
+      int64_t tick_start = get_program_time();
       handleServerTick(time_since_last_tick);
       last_tick_time = get_program_time();
+      #ifdef ESP_PLATFORM
+      static int64_t stat_time = 0, tick_max = 0;
+      int64_t tick_us = last_tick_time - tick_start;
+      if (tick_us > tick_max) tick_max = tick_us;
+      if (last_tick_time - stat_time > 5000000) {
+        stat_time = last_tick_time;
+        printf("[STATS] players=%d heap=%u minheap=%u tick_max_ms=%lld blocks=%d/%d\n",
+          client_count, (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
+          tick_max / 1000, block_changes_count, MAX_BLOCK_CHANGES);
+        tick_max = 0;
+      }
+      #endif
     }
 
     // Handle this individual client
@@ -736,6 +768,38 @@ void bareiron_main (void *pvParameters) {
   vTaskDelete(NULL);
 }
 
+#ifdef WG_ENDPOINT
+#include "esp_wireguard.h"
+#include "esp_netif_sntp.h"
+
+// Opens an outbound WireGuard tunnel to a public relay, which forwards
+// players to us. WireGuard handshakes carry timestamps that must increase
+// across reboots, so the clock is synced over SNTP first.
+static wireguard_config_t wg_config = ESP_WIREGUARD_CONFIG_DEFAULT();
+static wireguard_ctx_t wg_ctx = { 0 };
+
+static void wireguard_start () {
+  esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+  esp_netif_sntp_init(&sntp_config);
+  if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000)) != ESP_OK) {
+    printf("WireGuard: SNTP time sync timed out, handshake may be rejected\n");
+  }
+
+  wg_config.private_key = WG_PRIVATE_KEY;
+  wg_config.public_key = WG_PEER_PUBLIC_KEY;
+  wg_config.allowed_ip = WG_ADDRESS;
+  wg_config.allowed_ip_mask = WG_NETMASK;
+  wg_config.endpoint = WG_ENDPOINT;
+  wg_config.port = WG_PORT;
+  wg_config.persistent_keepalive = 25;
+
+  esp_err_t err = esp_wireguard_init(&wg_config, &wg_ctx);
+  if (err == ESP_OK) err = esp_wireguard_connect(&wg_ctx);
+  if (err != ESP_OK) printf("WireGuard: failed to start (%s)\n", esp_err_to_name(err));
+  else printf("WireGuard: tunnel to %s started, local address %s\n", WG_ENDPOINT, WG_ADDRESS);
+}
+#endif
+
 static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
   if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
     esp_wifi_connect();
@@ -743,6 +807,10 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
     esp_wifi_connect();
   } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
     printf("Got IP, starting server...\n\n");
+    #ifdef WG_ENDPOINT
+      static int wg_started = false;
+      if (!wg_started) { wg_started = true; wireguard_start(); }
+    #endif
     xTaskCreate(bareiron_main, "bareiron", 4096, NULL, 5, NULL);
   }
 }

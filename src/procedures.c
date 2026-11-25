@@ -74,6 +74,20 @@ void resetPlayerData (PlayerData *player) {
 // Assigns the given data to a player_data entry
 int reservePlayerData (int client_fd, uint8_t *uuid, char *name) {
 
+  // Names are verified by the Velocity proxy (online mode) but the UUID it
+  // forwards differs from the one used before the proxy existed. Adopt the
+  // new UUID for a saved player with the same name, so they keep their stuff.
+  for (int i = 0; i < MAX_PLAYERS; i ++) {
+    if (player_data[i].name[0] && !strncmp(player_data[i].name, name, 16) &&
+        memcmp(player_data[i].uuid, uuid, 16) != 0) {
+      int taken = 0;
+      for (int k = 0; k < MAX_PLAYERS; k ++)
+        if (k != i && memcmp(player_data[k].uuid, uuid, 16) == 0) taken = 1;
+      if (!taken) memcpy(player_data[i].uuid, uuid, 16);
+      break;
+    }
+  }
+
   for (int i = 0; i < MAX_PLAYERS; i ++) {
     // Found existing player entry (UUID match)
     if (memcmp(player_data[i].uuid, uuid, 16) == 0) {
@@ -198,6 +212,8 @@ void handlePlayerJoin (PlayerData* player) {
 
 void disconnectClient (int *client_fd, int cause) {
   if (*client_fd == -1) return;
+  discard_send(*client_fd);
+  clearOwnerAuth(*client_fd);
   client_count --;
   setClientState(*client_fd, STATE_NONE);
   handlePlayerDisconnect(*client_fd);
@@ -378,13 +394,18 @@ void spawnPlayer (PlayerData *player) {
   task_yield(); // Check task timer between packets
 
   // Send spawn chunk first
+  extern int64_t send_wait_us;
+  send_wait_us = 0;
+  int64_t chunk_t0 = get_program_time();
   sc_chunkDataAndUpdateLight(player->client_fd, _x, _z);
+  printf("[STATS] spawn chunk sent in %lld ms\n", (get_program_time() - chunk_t0) / 1000);
   for (int i = -VIEW_DISTANCE; i <= VIEW_DISTANCE; i ++) {
     for (int j = -VIEW_DISTANCE; j <= VIEW_DISTANCE; j ++) {
       if (i == 0 && j == 0) continue;
       sc_chunkDataAndUpdateLight(player->client_fd, _x + i, _z + j);
     }
   }
+  printf("[STATS] all spawn chunks sent in %lld ms (waiting on network: %lld ms)\n", (get_program_time() - chunk_t0) / 1000, send_wait_us / 1000);
   // Re-teleport player after all chunks have been sent
   sc_synchronizePlayerPosition(player->client_fd, spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch);
 

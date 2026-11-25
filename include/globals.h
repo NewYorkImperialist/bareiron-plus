@@ -5,12 +5,17 @@
 #include <unistd.h>
 
 #ifdef ESP_PLATFORM
-  #define WIFI_SSID "your-ssid"
-  #define WIFI_PASS "your-password"
   void task_yield ();
+
+  // WireGuard tunnel to a public relay, so players can join from the
+  // internet without port forwarding. Comment out WG_ENDPOINT to disable.
 #else
   #define task_yield();
 #endif
+
+// WiFi, WireGuard keys and the owner password live in secrets.h (not in git).
+// Copy include/secrets.example.h to include/secrets.h and fill it in.
+#include "secrets.h"
 
 #define true 1
 #define false 0
@@ -32,7 +37,15 @@
 #define GAMEMODE 0
 
 // Max render distance, determines how many chunks to send
-#define VIEW_DISTANCE 2
+// Minecraft usernames allowed to use owner commands (!help in chat), comma-separated
+// Only these Minecraft usernames may join, comma-separated. Comment out to allow anyone.
+#define WHITELIST "NewYorkImperial"
+
+#define OWNER_NAMES "NewYorkImperial"
+// bareiron has no account verification, so anyone can join with any name.
+// Owners must also type "!op <password>" once per session.
+
+#define VIEW_DISTANCE 1
 
 // Time between server ticks in microseconds (default = 1s)
 #define TIME_BETWEEN_TICKS 1000000
@@ -81,9 +94,9 @@
 // When targeting ESP-IDF, LittleFS is used to manage flash reads and
 // writes. Flash is typically *very* slow and unreliable, which is why
 // this option is disabled by default when targeting ESP-IDF.
-#ifndef ESP_PLATFORM
-  #define SYNC_WORLD_TO_DISK
-#endif
+// Enabled on ESP32 too: world data is saved to a LittleFS partition in flash
+// (see partitions.csv), so it survives power loss.
+#define SYNC_WORLD_TO_DISK
 
 // The minimum interval (in microseconds) at which certain data is written
 // to disk/flash. Bounded on the low end by TIME_BETWEEN_TICKS. By default,

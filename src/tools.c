@@ -42,6 +42,7 @@
 uint64_t total_bytes_received = 0;
 
 ssize_t recv_all (int client_fd, void *buf, size_t n, uint8_t require_first) {
+  flush_send();
   char *p = buf;
   size_t total = 0;
 
@@ -89,7 +90,8 @@ ssize_t recv_all (int client_fd, void *buf, size_t n, uint8_t require_first) {
   return total; // got exactly n bytes
 }
 
-ssize_t send_all (int client_fd, const void *buf, ssize_t len) {
+int64_t send_wait_us = 0; // time spent waiting on the network, for stats
+static ssize_t send_raw (int client_fd, const void *buf, ssize_t len) {
   // Treat any input buffer as *uint8_t for simplicity
   const uint8_t *p = (const uint8_t *)buf;
   ssize_t sent = 0;
@@ -133,6 +135,43 @@ ssize_t send_all (int client_fd, const void *buf, ssize_t len) {
   }
 
   return sent;
+}
+
+/*
+ * Outgoing data is collected in one buffer and sent in large pieces.
+ * Packets are built from many tiny writes (one byte, one int), and
+ * sending each one separately made a 150 KB chunk take over a second.
+ * The buffer belongs to one client at a time and is flushed when a
+ * different client is written to, when it fills up, before reading,
+ * and once per main loop iteration.
+ */
+#define SEND_BUF_LEN 4096
+static uint8_t send_buf[SEND_BUF_LEN];
+static int send_buf_len = 0;
+static int send_buf_fd = -1;
+
+void flush_send () {
+  if (send_buf_len == 0) return;
+  // Reset first, so a disconnect triggered inside send_raw can't re-flush
+  int fd = send_buf_fd, len = send_buf_len;
+  send_buf_len = 0;
+  send_buf_fd = -1;
+  int64_t t0 = get_program_time();
+  send_raw(fd, send_buf, len);
+  send_wait_us += get_program_time() - t0;
+}
+
+void discard_send (int client_fd) {
+  if (send_buf_fd == client_fd) { send_buf_len = 0; send_buf_fd = -1; }
+}
+
+ssize_t send_all (int client_fd, const void *buf, ssize_t len) {
+  if (send_buf_fd != client_fd || send_buf_len + len > SEND_BUF_LEN) flush_send();
+  if (len >= SEND_BUF_LEN) return send_raw(client_fd, buf, len);
+  memcpy(send_buf + send_buf_len, buf, len);
+  send_buf_len += len;
+  send_buf_fd = client_fd;
+  return len;
 }
 
 void discard_all (int client_fd, size_t remaining, uint8_t require_first) {
@@ -293,3 +332,16 @@ int64_t get_program_time () {
   return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
 }
 #endif
+
+// Checks whether name is in a comma-separated list like "Alice,Bob"
+int nameInList (const char *list, const char *name) {
+  size_t len = strlen(name);
+  while (*list) {
+    const char *end = strchr(list, ',');
+    size_t n = end ? (size_t)(end - list) : strlen(list);
+    if (n == len && !strncmp(list, name, n)) return 1;
+    if (!end) break;
+    list = end + 1;
+  }
+  return 0;
+}
