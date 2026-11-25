@@ -483,6 +483,12 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
 
 }
 
+#ifdef ESP_PLATFORM
+// WireGuard send counters for [STATS]. Real values come from
+// patches/esp_wireguard-stats-counters.patch; these zeros are the fallback.
+__attribute__((weak)) volatile uint32_t wg_tx_ok = 0, wg_tx_fail = 0, wg_tx_nomem = 0;
+#endif
+
 int main () {
   #ifdef _WIN32 //initialize windows socket
     WSADATA wsa;
@@ -624,7 +630,6 @@ int main () {
       if (tick_us > tick_max) tick_max = tick_us;
       if (last_tick_time - stat_time > 5000000) {
         stat_time = last_tick_time;
-        extern volatile uint32_t wg_tx_ok, wg_tx_fail, wg_tx_nomem;
         wifi_ap_record_t ap; int rssi = 0;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) rssi = ap.rssi;
         printf("[STATS] players=%d heap=%u minheap=%u largest=%u tick_max_ms=%lld blocks=%d/%d rssi=%d wg_ok=%lu wg_fail=%lu wg_nomem=%lu\n",

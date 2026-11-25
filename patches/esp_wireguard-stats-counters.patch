@@ -1,0 +1,29 @@
+diff --git a/src/wireguardif.c b/src/wireguardif.c
+index 52ea926..ab1a924 100644
+--- a/src/wireguardif.c
++++ b/src/wireguardif.c
+@@ -87,11 +87,15 @@ static bool wireguardif_can_send_initiation(struct wireguard_peer *peer) {
+ 	return ((peer->last_initiation_tx == 0) || (wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)));
+ }
+ 
++// bareiron: drop counters, printed in the [STATS] line
++volatile uint32_t wg_tx_ok = 0, wg_tx_fail = 0, wg_tx_nomem = 0;
+ static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct wireguard_peer *peer) {
+ 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
+ 	// Send to last know port, not the connect port
+ 	//TODO: Support DSCP and ECN - lwip requires this set on PCB globally, not per packet
+-	return udp_sendto_if(device->udp_pcb, q, &peer->ip, peer->port, device->underlying_netif);
++	err_t e = udp_sendto_if(device->udp_pcb, q, &peer->ip, peer->port, device->underlying_netif);
++	if (e == ERR_OK) wg_tx_ok ++; else wg_tx_fail ++;
++	return e;
+ }
+ 
+ static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip_addr_t *ipaddr, u16_t port) {
+@@ -180,6 +184,7 @@ static err_t wireguardif_output_to_peer(struct netif *netif, struct pbuf *q, con
+ 
+ 			} else {
+ 				// Failed to allocate memory
++				wg_tx_nomem ++;
+ 				result = ERR_MEM;
+ 			}
+ 		} else {
