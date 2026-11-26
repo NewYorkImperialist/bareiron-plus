@@ -1,0 +1,63 @@
+# bareiron tunnel relay: pairs the ESP32's outbound tunnel connections with
+# Velocity's backend connections, and forwards players to Velocity with a
+# PROXY v1 header. See the docstring at the top of tunnel.py.
+#
+# Install: /etc/systemd/system/bareiron-relay.service
+# Needs:   system user/group mctunnel; /opt/bareiron-relay/tunnel.py;
+#          /etc/bareiron-tunnel/secret (root:mctunnel, mode 0640).
+# Logs:    journalctl -u bareiron-relay -f
+
+[Unit]
+Description=bareiron tunnel relay (ESP32 spares <-> Velocity)
+Documentation=file:///opt/bareiron-relay/tunnel.py
+Wants=network-online.target
+After=network-online.target
+# Keep retrying every RestartSec forever instead of giving up after 5 quick
+# failures (for example while Velocity still holds port 25565 during a switch).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mctunnel
+Group=mctunnel
+ExecStart=/usr/bin/python3 /opt/bareiron-relay/tunnel.py
+# Optional overrides, one RELAY_*=value per line (see tunnel.py --help),
+# e.g. RELAY_LOG_LEVEL=DEBUG. The leading "-" means the file may be absent.
+EnvironmentFile=-/etc/bareiron-tunnel/relay.env
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+LimitNOFILE=65536
+
+# Port 25565 is >= 1024 (net.ipv4.ip_unprivileged_port_start defaults to
+# 1024), so binding it needs no capability: all capabilities are dropped.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+# Hardening. The relay only needs to read its script and secret, and use TCP.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# AF_UNIX is needed: asyncio wakes its event loop through a socketpair.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

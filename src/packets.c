@@ -238,6 +238,9 @@ int sc_loginPlay (int client_fd) {
   // secure chat
   writeByte(client_fd, 0);
 
+  // Vanilla follows Login with the difficulty, otherwise clients show Normal
+  sc_changeDifficulty(client_fd, difficulty);
+
   return 0;
 
 }
@@ -330,9 +333,13 @@ int sc_setCenterChunk (int client_fd, int x, int y) {
 }
 
 // S->C Chunk Data and Update Light
-// True if this connection comes from Velocity (TRUSTED_PROXY_IP in globals.h)
+// True if this connection comes from Velocity: through the relay tunnel
+// (marked with setTrusted), or, without the tunnel, from TRUSTED_PROXY_IP
 int isTrustedProxy (int client_fd) {
-  #ifdef TRUSTED_PROXY_IP
+  if (isTrusted(client_fd)) return 1;
+  // Only the WireGuard setup has a trusted peer address. With the tunnel,
+  // every relay connection is marked explicitly instead.
+  #if defined(TRUSTED_PROXY_IP) && !defined(TUNNEL_HOST)
     struct sockaddr_in peer;
     socklen_t peer_len = sizeof(peer);
     if (getpeername(client_fd, (struct sockaddr *)&peer, &peer_len) == 0 &&
@@ -675,16 +682,27 @@ int sc_openScreen (int client_fd, uint8_t window, const char *title, uint16_t le
 // C->S Use Item
 int cs_useItem (int client_fd) {
 
-  uint8_t hand = readByte(client_fd);
+  uint8_t hand = readVarInt(client_fd); // 0: main hand, 1: off hand
   int sequence = readVarInt(client_fd);
-
-  // Ignore yaw/pitch
-  recv_all(client_fd, recv_buffer, 8, false);
+  float yaw = readFloat(client_fd);
+  float pitch = readFloat(client_fd);
+  sc_acknowledgeBlockChange(client_fd, sequence);
 
   PlayerData *player;
   if (getPlayerData(client_fd, &player)) return 1;
 
-  handlePlayerUseItem(player, 0, 0, 0, 255);
+  // The packet carries the player's rotation, which shields need. The
+  // client's yaw isn't wrapped, so bring it into -180..180 first.
+  int yaw_deg = (int)yaw % 360;
+  if (yaw_deg >= 180) yaw_deg -= 360;
+  if (yaw_deg < -180) yaw_deg += 360;
+  player->yaw = yaw_deg * 127 / 180;
+  player->pitch = pitch / 90.0f * 127.0f;
+
+  // Raising a shield, in either hand
+  if (startBlocking(player, hand)) return 0;
+  // Everything else is only used from the main hand
+  if (hand == 0) handlePlayerUseItem(player, 0, 0, 0, 255);
 
   return 0;
 }
@@ -880,6 +898,7 @@ int cs_setPlayerPositionAndRotation (int client_fd, double *x, double *y, double
   *pitch = readFloat(client_fd);
 
   *on_ground = readByte(client_fd) & 0x01;
+  updatePlayerMotion(client_fd, true, *y, *on_ground);
 
   return 0;
 }
@@ -892,6 +911,7 @@ int cs_setPlayerPosition (int client_fd, double *x, double *y, double *z, uint8_
   *z = readDouble(client_fd);
 
   *on_ground = readByte(client_fd) & 0x01;
+  updatePlayerMotion(client_fd, true, *y, *on_ground);
 
   return 0;
 }
@@ -903,6 +923,7 @@ int cs_setPlayerRotation (int client_fd, float *yaw, float *pitch, uint8_t *on_g
   *pitch = readFloat(client_fd);
 
   *on_ground = readByte(client_fd) & 0x01;
+  updatePlayerMotion(client_fd, false, 0, *on_ground);
 
   return 0;
 }
@@ -910,6 +931,7 @@ int cs_setPlayerRotation (int client_fd, float *yaw, float *pitch, uint8_t *on_g
 int cs_setPlayerMovementFlags (int client_fd, uint8_t *on_ground) {
 
   *on_ground = readByte(client_fd) & 0x01;
+  updatePlayerMotion(client_fd, false, 0, *on_ground);
 
   PlayerData *player;
   if (!getPlayerData(client_fd, &player))
@@ -933,7 +955,7 @@ int cs_swingArm (int client_fd) {
       break;
     }
     case 1: {
-      animation = 2;
+      animation = 3; // Swing offhand (2 is "leave bed")
       break;
     }
   }
@@ -964,6 +986,8 @@ int cs_setHeldItem (int client_fd) {
   uint8_t slot = readUint16(client_fd);
   if (slot >= 9) return 1;
 
+  // Switching away from a raised shield lowers it
+  if (slot != player->hotbar) stopBlocking(player, 0);
   player->hotbar = slot;
 
   return 0;
@@ -1241,9 +1265,15 @@ int cs_clientStatus (int client_fd) {
   if (getPlayerData(client_fd, &player)) return 1;
 
   if (id == 0) {
+    // Only the dead can respawn (vanilla ignores this otherwise)
+    if (player->health != 0) return 0;
     sc_respawn(client_fd);
-    resetPlayerData(player);
+    // Their items were already kept or cleared when they died
+    respawnPlayer(player);
+    // Resends the whole inventory, health and chunks
     spawnPlayer(player);
+    // Vanilla resends the difficulty after a respawn
+    sc_changeDifficulty(client_fd, difficulty);
   }
 
   return 0;
@@ -1461,9 +1491,41 @@ int cs_chat (int client_fd) {
       sc_systemChat(client_fd, reply, n);
       goto cleanup;
     }
+    if (!strncmp(cmd, "!keepinv", 8)) {
+      keep_inventory = !keep_inventory;
+      int n = snprintf(reply, sizeof(reply), "§akeepInventory is now %s", keep_inventory ? "on" : "off");
+      sc_systemChat(client_fd, reply, n);
+      goto cleanup;
+    }
+    if (!strncmp(cmd, "!difficulty", 11)) {
+      static const char *const names[4] = { "Peaceful", "Easy", "Normal", "Hard" };
+      // Takes a number (0-3) or a name, of which the first letter is enough
+      char *arg = cmd + 11;
+      while (*arg == ' ') arg ++;
+      int value = -1;
+      if (*arg >= '0' && *arg <= '3') value = *arg - '0';
+      else for (int i = 0; i < 4; i ++) if ((*arg | 32) == (names[i][0] | 32)) value = i;
+      if (*arg != '\0' && value == -1) {
+        const char usage[] = "§7Usage: !difficulty [peaceful|easy|normal|hard]";
+        sc_systemChat(client_fd, (char *)usage, (uint16_t)sizeof(usage) - 1);
+        goto cleanup;
+      }
+      if (value != -1 && value != difficulty) {
+        difficulty = value;
+        for (int i = 0; i < MAX_PLAYERS; i ++) {
+          if (player_data[i].client_fd == -1) continue;
+          if (getClientState(player_data[i].client_fd) != STATE_PLAY) continue;
+          sc_changeDifficulty(player_data[i].client_fd, difficulty);
+        }
+      }
+      int n = snprintf(reply, sizeof(reply), "§aDifficulty: %s", names[difficulty & 3]);
+      sc_systemChat(client_fd, reply, n);
+      goto cleanup;
+    }
     if (!strncmp(cmd, "!help", 5)) {
       const char owner_help[] = "§7Owner commands:\n"
-      "  !heal  !fly  !kit  !day  !night  !stats\n"
+      "  !heal  !fly  !kit  !day  !night  !stats  !keepinv\n"
+      "  !difficulty [peaceful|easy|normal|hard]\n"
       "  !give <item id> [count]  (e.g. 862 = diamond)\n"
       "  !tp <player>  !kick <player>\n"
       "  !msg <player> <message>";
@@ -1594,6 +1656,50 @@ int sc_pickupItem (int client_fd, int collected, int collector, uint8_t count) {
   writeVarInt(client_fd, collected);
   writeVarInt(client_fd, collector);
   writeVarInt(client_fd, count);
+
+  return 0;
+}
+
+// S->C Change Difficulty
+int sc_changeDifficulty (int client_fd, uint8_t level) {
+
+  writeVarInt(client_fd, 3);
+  writeByte(client_fd, 0x0A);
+
+  writeByte(client_fd, level); // 0: peaceful, 1: easy, 2: normal, 3: hard
+  writeByte(client_fd, true); // Locked, players can't change it
+
+  return 0;
+}
+
+// S->C Set Entity Velocity, in 1/8000 of a block per vanilla tick (50 ms).
+// Sent for a player's own entity, it pushes them (knockback).
+int sc_setEntityVelocity (int client_fd, int id, int16_t vx, int16_t vy, int16_t vz) {
+
+  writeVarInt(client_fd, 7 + sizeVarInt(id));
+  writeByte(client_fd, 0x5E);
+
+  writeVarInt(client_fd, id);
+  writeUint16(client_fd, vx);
+  writeUint16(client_fd, vy);
+  writeUint16(client_fd, vz);
+
+  return 0;
+}
+
+// S->C Entity Sound Effect, plays a sound_event registry entry at an entity
+int sc_entitySoundEffect (int client_fd, int sound_id, uint8_t category, int entity_id, float volume, float pitch) {
+
+  // The registry ID is sent plus one; 0 would mean an inline sound follows
+  writeVarInt(client_fd, 17 + sizeVarInt(sound_id + 1) + sizeVarInt(category) + sizeVarInt(entity_id));
+  writeByte(client_fd, 0x6D);
+
+  writeVarInt(client_fd, sound_id + 1);
+  writeVarInt(client_fd, category);
+  writeVarInt(client_fd, entity_id);
+  writeFloat(client_fd, volume);
+  writeFloat(client_fd, pitch);
+  writeUint64(client_fd, fast_rand()); // Seed for picking a sound variant
 
   return 0;
 }

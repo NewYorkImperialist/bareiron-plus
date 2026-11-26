@@ -1,7 +1,9 @@
 const fs = require("fs/promises");
 const path = require("path");
 
-// Overrides for block-to-item conversion
+// Overrides for block-to-item conversion (what mining a block gives, B_to_I)
+// Blocks not listed here give their own item, if they have one.
+// A value of null means the block gives nothing.
 const blockToItemOverrides = {
   "grass_block": "dirt",
   "snowy_grass_block": "dirt",
@@ -13,64 +15,231 @@ const blockToItemOverrides = {
   "coal_ore": "coal",
   "copper_ore": "raw_copper",
   "snow": "snowball",
-  "dead_bush": "stick"
+  "dead_bush": "stick",
+  "nether_gold_ore": "gold_nugget",
+  "nether_quartz_ore": "quartz",
+  "crimson_nylium": "netherrack",
+  "warped_nylium": "netherrack",
+  "weeping_vines_plant": "weeping_vines",
+  "twisting_vines_plant": "twisting_vines",
+  "spawner": null
 };
 
-// Blacklisted block name strings
-const blockBlacklist = [
-  "spruce_",
-  "birch_",
-  "jungle_",
-  "acacia_",
-  "dark_oak_",
-  "mangrove_",
-  "cherry_",
-  "pale_oak_",
-  "crimson_",
-  "warped_",
-  "bamboo_",
-  "deepslate",
-  "infested_",
-  "stained_",
-  "_terracotta",
-  "_head"
+/**
+ * The block palette. A block's index in this list is its 8-bit B_ ID,
+ * and the world is saved to flash as raw B_ IDs. This list is therefore
+ * frozen: never reorder, insert or remove entries, or saved blocks will
+ * turn into other blocks.
+ *
+ * It is the palette that the old whitelist + registry order algorithm
+ * built from the 1.21.8 data. New blocks take over unused filler entries
+ * through `paletteSubstitutions` below; this list itself stays as it is.
+ *
+ * Names refer to a block's default state, unless listed in `blockVariants`.
+ */
+const frozenPalette = [
+  /*   0 */ "air", "water", "water_1", "water_2", "water_3", "water_4",
+  /*   6 */ "water_5", "water_6", "water_7", "lava", "lava_2", "lava_4",
+  /*  12 */ "lava_6", "snowy_grass_block", "mud", "moss_carpet", "oak_slab", "stone_slab",
+  /*  18 */ "cobblestone_slab", "composter", "coal_block", "copper_ore", "copper_block", "stone",
+  /*  24 */ "granite", "polished_granite", "diorite", "polished_diorite", "andesite", "polished_andesite",
+  /*  30 */ "grass_block", "dirt", "coarse_dirt", "podzol", "cobblestone", "oak_planks",
+  /*  36 */ "oak_sapling", "bedrock", "sand", "suspicious_sand", "red_sand", "gravel",
+  /*  42 */ "suspicious_gravel", "gold_ore", "iron_ore", "coal_ore", "nether_gold_ore", "oak_log",
+  /*  48 */ "stripped_oak_log", "oak_wood", "stripped_oak_wood", "oak_leaves", "azalea_leaves", "flowering_azalea_leaves",
+  /*  54 */ "sponge", "wet_sponge", "glass", "lapis_ore", "lapis_block", "dispenser",
+  /*  60 */ "sandstone", "chiseled_sandstone", "cut_sandstone", "note_block", "white_bed", "orange_bed",
+  /*  66 */ "magenta_bed", "light_blue_bed", "yellow_bed", "lime_bed", "pink_bed", "gray_bed",
+  /*  72 */ "light_gray_bed", "cyan_bed", "purple_bed", "blue_bed", "brown_bed", "green_bed",
+  /*  78 */ "red_bed", "black_bed", "powered_rail", "detector_rail", "sticky_piston", "cobweb",
+  /*  84 */ "short_grass", "fern", "dead_bush", "bush", "short_dry_grass", "tall_dry_grass",
+  /*  90 */ "seagrass", "piston", "white_wool", "orange_wool", "magenta_wool", "light_blue_wool",
+  /*  96 */ "yellow_wool", "lime_wool", "pink_wool", "gray_wool", "light_gray_wool", "cyan_wool",
+  /* 102 */ "purple_wool", "blue_wool", "brown_wool", "green_wool", "red_wool", "black_wool",
+  /* 108 */ "dandelion", "torchflower", "poppy", "blue_orchid", "allium", "azure_bluet",
+  /* 114 */ "red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "oxeye_daisy", "cornflower",
+  /* 120 */ "wither_rose", "lily_of_the_valley", "brown_mushroom", "red_mushroom", "gold_block", "iron_block",
+  /* 126 */ "bricks", "tnt", "bookshelf", "chiseled_bookshelf", "mossy_cobblestone", "obsidian",
+  /* 132 */ "torch", "spawner", "creaking_heart", "oak_stairs", "chest", "diamond_ore",
+  /* 138 */ "diamond_block", "crafting_table", "wheat", "farmland", "furnace", "oak_sign",
+  /* 144 */ "oak_door", "ladder", "rail", "cobblestone_stairs", "oak_hanging_sign", "lever",
+  /* 150 */ "stone_pressure_plate", "iron_door", "oak_pressure_plate", "redstone_ore", "redstone_torch", "stone_button",
+  /* 156 */ "snow", "ice", "snow_block", "cactus", "cactus_flower", "clay",
+  /* 162 */ "sugar_cane", "jukebox", "oak_fence", "netherrack", "soul_sand", "soul_soil",
+  /* 168 */ "basalt", "polished_basalt", "soul_torch", "glowstone", "carved_pumpkin", "jack_o_lantern",
+  /* 174 */ "cake", "repeater", "oak_trapdoor", "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks",
+  /* 180 */ "chiseled_stone_bricks", "packed_mud", "mud_bricks", "brown_mushroom_block", "red_mushroom_block", "mushroom_stem",
+  /* 186 */ "iron_bars", "chain", "glass_pane", "pumpkin", "melon", "vine",
+  /* 192 */ "glow_lichen", "resin_clump", "oak_fence_gate", "brick_stairs", "stone_brick_stairs", "mud_brick_stairs",
+  /* 198 */ "mycelium", "lily_pad", "resin_block", "resin_bricks", "resin_brick_stairs", "resin_brick_slab",
+  /* 204 */ "resin_brick_wall", "chiseled_resin_bricks", "nether_bricks", "nether_brick_fence", "nether_brick_stairs", "nether_wart",
+  /* 210 */ "enchanting_table", "brewing_stand", "cauldron", "end_portal_frame", "end_stone", "dragon_egg",
+  /* 216 */ "redstone_lamp", "sandstone_stairs", "emerald_ore", "ender_chest", "tripwire_hook", "emerald_block",
+  /* 222 */ "command_block", "beacon", "cobblestone_wall", "mossy_cobblestone_wall", "flower_pot", "oak_button",
+  /* 228 */ "skeleton_skull", "wither_skeleton_skull", "anvil", "chipped_anvil", "damaged_anvil", "trapped_chest",
+  /* 234 */ "light_weighted_pressure_plate", "heavy_weighted_pressure_plate", "comparator", "daylight_detector", "redstone_block", "nether_quartz_ore",
+  /* 240 */ "hopper", "quartz_block", "chiseled_quartz_block", "quartz_pillar", "quartz_stairs", "activator_rail",
+  /* 246 */ "dropper", "slime_block", "barrier", "light", "iron_trapdoor", "prismarine",
+  /* 252 */ "prismarine_bricks", "dark_prismarine", "prismarine_stairs", "prismarine_brick_stairs"
 ];
 
-// Whitelisted blocks, i.e. guaranteed to be included
-const blockWhitelist = [
-  "air",
-  "water",
-  "water_1",
-  "water_2",
-  "water_3",
-  "water_4",
-  "water_5",
-  "water_6",
-  "water_7",
-  "lava",
-  "lava_2",
-  "lava_4",
-  "lava_6",
-  "snowy_grass_block",
-  "mud",
-  "moss_carpet",
-  "oak_slab",
-  "stone_slab",
-  "cobblestone_slab",
-  "composter",
-  "coal_block",
-  "copper_ore",
-  "copper_block"
-];
+/**
+ * Filler entries reused for new blocks, as { old name: new name }.
+ * The new block takes over the old block's B_ ID.
+ *
+ * Only reuse an entry if the old block can't be in a saved world:
+ * bareiron never generates it (worldgen.c, structures.c), its item can't
+ * be obtained (mining drops, crafting.c, smelting, mob drops), and no code
+ * uses its B_ name. The owner-only "!give" command can hand out any item,
+ * so prefer blocks that nobody would ask for.
+ *
+ * Never reuse entry 255: block_changes uses 0xFF to mark an empty entry,
+ * so a block with ID 255 can't be placed or saved.
+ */
+const paletteSubstitutions = {
+  // Archaeology (39, 42)
+  "suspicious_sand": "blackstone",
+  "suspicious_gravel": "gilded_blackstone",
+  // Lush caves (52, 53) and ocean monuments (54, 55)
+  "azalea_leaves": "nether_wart_block",
+  "flowering_azalea_leaves": "warped_wart_block",
+  "sponge": "shroomlight",
+  "wet_sponge": "bone_block",
+  // Dyed beds other than white and red (65 to 77, 79).
+  // Each bed head comes right after its foot, e.g. B_white_bed_head == B_white_bed + 1
+  "orange_bed": "white_bed_head",
+  "magenta_bed": "nether_portal",
+  "light_blue_bed": "nether_portal_z",
+  "yellow_bed": "end_portal",
+  "lime_bed": "end_portal_frame_eye",
+  "pink_bed": "fire",
+  "gray_bed": "soul_fire",
+  "light_gray_bed": "crying_obsidian",
+  "cyan_bed": "magma_block",
+  "purple_bed": "crimson_nylium",
+  "blue_bed": "warped_nylium",
+  "brown_bed": "crimson_stem",
+  "green_bed": "warped_stem",
+  "black_bed": "red_bed_head",
+  // Chiseled bookshelf (129) and the pale garden (134, 193, 200 to 205)
+  "chiseled_bookshelf": "end_stone_bricks",
+  "creaking_heart": "ancient_debris",
+  "resin_clump": "nether_sprouts",
+  "resin_block": "crimson_fungus",
+  "resin_bricks": "warped_fungus",
+  "resin_brick_stairs": "crimson_roots",
+  "resin_brick_slab": "warped_roots",
+  "resin_brick_wall": "weeping_vines",
+  "chiseled_resin_bricks": "weeping_vines_plant",
+  // Ocean monuments (251 to 254)
+  "prismarine": "polished_blackstone_bricks",
+  "prismarine_bricks": "cracked_polished_blackstone_bricks",
+  "dark_prismarine": "twisting_vines",
+  "prismarine_stairs": "twisting_vines_plant"
+};
 
-// Currently, only 4 biome types are supported, excluding "beach"
+/**
+ * Palette names that stand for a block state other than the default one.
+ * The properties are applied on top of the base block's default state,
+ * and must select exactly one state from the block report.
+ */
+const blockVariants = {
+  "snowy_grass_block": { base: "grass_block", properties: { snowy: "true" } },
+  "nether_portal_z": { base: "nether_portal", properties: { axis: "z" } },
+  "end_portal_frame_eye": { base: "end_portal_frame", properties: { eye: "true" } },
+  "white_bed_head": { base: "white_bed", properties: { part: "head" } },
+  "red_bed_head": { base: "red_bed", properties: { part: "head" } }
+};
+// Fluid levels (water_1 to water_7, and lava_2, lava_4, lava_6)
+for (let i = 1; i <= 7; i ++) {
+  blockVariants["water_" + i] = { base: "water", properties: { level: `${i}` } };
+}
+for (const i of [2, 4, 6]) {
+  blockVariants["lava_" + i] = { base: "lava", properties: { level: `${i}` } };
+}
+
+// Biomes, indexed by W_ ID. Chunk data stores these IDs, so only append.
+// The overworld generator uses the first 4, plus "beach" between them.
 const biomes = [
   "plains",
   "mangrove_swamp",
   "desert",
   "snowy_plains",
-  "beach"
+  "beach",
+  // Nether
+  "nether_wastes",
+  "soul_sand_valley",
+  "crimson_forest",
+  "warped_forest",
+  "basalt_deltas",
+  // End
+  "the_end",
+  "end_highlands",
+  "end_midlands",
+  "small_end_islands",
+  "end_barrens"
 ];
+
+// Dimension types, indexed by DIM_ ID (used in Login and Respawn packets).
+// Only append; "overworld" must stay first.
+const dimensionTypes = [
+  "overworld",
+  "the_nether",
+  "the_end"
+];
+
+// Apply the substitutions to the frozen palette, checking that no ID moves
+function buildPaletteNames () {
+
+  if (frozenPalette.length !== 256) {
+    throw new Error(`The frozen palette has ${frozenPalette.length} entries, expected 256`);
+  }
+  if (new Set(frozenPalette).size !== 256) {
+    throw new Error("The frozen palette has duplicate entries");
+  }
+
+  const names = [...frozenPalette];
+  for (const [oldName, newName] of Object.entries(paletteSubstitutions)) {
+    const index = frozenPalette.indexOf(oldName);
+    if (index === -1) throw new Error(`Substituted block "${oldName}" isn't in the palette`);
+    if (index === 255) throw new Error(`Can't substitute "${oldName}": ID 255 can't be stored in block_changes`);
+    names[index] = newName;
+  }
+
+  if (new Set(names).size !== 256) {
+    throw new Error("Palette substitutions created duplicate entries");
+  }
+  for (const name of names) {
+    if (!/^[a-z0-9_]+$/.test(name)) throw new Error(`Invalid palette name "${name}"`);
+  }
+
+  return names;
+
+}
+
+// Find the block state ID of a palette name
+function resolveBlockState (blockSource, name) {
+
+  const variant = blockVariants[name];
+  const baseName = variant ? variant.base : name;
+
+  const entry = blockSource["minecraft:" + baseName];
+  if (!entry) throw new Error(`Unknown block "${baseName}" (palette entry "${name}")`);
+  const defaultState = entry.states.find(c => c.default);
+  if (!defaultState) throw new Error(`Block "${baseName}" has no default state`);
+
+  if (!variant) return defaultState.id;
+
+  const wanted = { ...(defaultState.properties || {}), ...variant.properties };
+  const matches = entry.states.filter(state =>
+    Object.entries(wanted).every(([key, value]) => state.properties && state.properties[key] === value)
+  );
+  if (matches.length !== 1) {
+    throw new Error(`Variant "${name}" matches ${matches.length} states of "${baseName}", expected 1`);
+  }
+  return matches[0].id;
+
+}
 
 // Extract item and block data from registry dump
 async function extractItemsAndBlocks () {
@@ -85,78 +254,47 @@ async function extractItemsAndBlocks () {
   // Retrieve the registry list for blocks too, used later in tags
   const blockRegistrySource = registriesJSON["minecraft:block"].entries;
 
-  // Sort blocks by their network ID
-  // Since we're only storing 256 blocks, this prioritizes the "common" ones first
-  const sortedBlocks = Object.entries(blockSource);
-  sortedBlocks.sort((a, b) => {
-    const aState = a[1].states.find(c => c.default);
-    if (!aState) return 1;
-    const bState = b[1].states.find(c => c.default);
-    if (!bState) return -1;
-    return aState.id - bState.id;
-  });
-
-  // Create name-id pair objects for easier parsing
-  const blocks = {}, items = {};
-
-  for (const entry of sortedBlocks) {
-    const defaultState = entry[1].states.find(c => c.default);
-    if (!defaultState) continue;
-    // Check if a part of this block's name is in the blacklist
-    let found = false;
-    for (const str of blockBlacklist) {
-      if (entry[0].includes(str)) {
-        found = true;
-        break;
-      }
-    }
-    if (found) continue;
-    // Register the block ID
-    blocks[entry[0].replace("minecraft:", "")] = defaultState.id;
-    // Include "snowy" variants of blocks as well
-    if ("properties" in defaultState && "snowy" in defaultState.properties) {
-      const snowyState = entry[1].states.find(c => c.properties.snowy);
-      blocks["snowy_" + entry[0].replace("minecraft:", "")] = snowyState.id;
-    }
-    // Include levels for fluids
-    if ("fluid" in entry[1].definition) {
-      for (let i = 1; i <= 7; i ++) {
-        blocks[entry[0].replace("minecraft:", "") + "_" + i] = defaultState.id + i;
-      }
-    }
-  }
-
+  const items = {};
   for (const item in itemSource) {
     items[item.replace("minecraft:", "")] = itemSource[item].protocol_id;
   }
 
   /**
-   * Create a block network ID palette.
-   * The goal is to pack as many meaningful blocks into 256 IDs as
-   * possible. For this, we only include blocks that have corresponding
-   * items, outside of some exceptions.
+   * Build the block network ID palette from the frozen list, and map
+   * blocks to items while we're at it. `mapping` feeds I_to_B, so it only
+   * holds the item that places each block. `mappingWithOverrides` feeds
+   * B_to_I, the item that mining each block gives.
    */
+  const paletteNames = buildPaletteNames();
   const palette = {};
-
-  // While we're at it, map block IDs to item IDs
   const mapping = [], mappingWithOverrides = [];
 
-  // Handle explicitly whitelisted blocks first
-  for (const block of blockWhitelist) {
-    palette[block] = blocks[block];
-    mapping.push(items[block] || 0);
-    mappingWithOverrides.push(items[blockToItemOverrides[block]] || items[block] || 0);
-    if (mapping.length === 256) break;
+  for (let i = 0; i < paletteNames.length; i ++) {
+    const block = paletteNames[i];
+    const variant = blockVariants[block];
+    const baseName = variant ? variant.base : block;
+
+    palette[block] = resolveBlockState(blockSource, block);
+
+    // Variants share their base block's item, which should place the base
+    // block. Nothing may place ID 255 (0xFF marks empty block changes).
+    mapping.push(variant || i === 255 ? 0 : (items[block] || 0));
+
+    if (block in blockToItemOverrides) {
+      const drop = blockToItemOverrides[block];
+      if (drop !== null && !(drop in items)) {
+        throw new Error(`Unknown item "${drop}" in drop override for "${block}"`);
+      }
+      mappingWithOverrides.push(drop === null ? 0 : items[drop]);
+    } else {
+      mappingWithOverrides.push(items[baseName] || 0);
+    }
   }
 
-  // Continue adding blocks with matching items
-  for (const block in blocks) {
-    if (!(block in items)) continue;
-    if (blockWhitelist.includes(block)) continue;
-    palette[block] = blocks[block];
-    mapping.push(items[block] || 0);
-    mappingWithOverrides.push(items[blockToItemOverrides[block]] || items[block] || 0);
-    if (mapping.length === 256) break;
+  // I_to_B is a switch statement, so an item can't place two blocks
+  const placingItems = mapping.filter(c => c);
+  if (new Set(placingItems).size !== placingItems.length) {
+    throw new Error("Two palette entries are placed by the same item");
   }
 
   // Build list of block IDs, but from the registries
@@ -166,7 +304,7 @@ async function extractItemsAndBlocks () {
     blockRegistry[block.replace("minecraft:", "")] = blockRegistrySource[block].protocol_id;
   }
 
-  return { blocks, items, palette, mapping, mappingWithOverrides, blockRegistry };
+  return { items, palette, mapping, mappingWithOverrides, blockRegistry };
 
 }
 
@@ -187,6 +325,8 @@ function writeVarInt (value) {
 async function scanDirectory (basePath, currentPath = "") {
   const entries = {};
   const items = await fs.readdir(path.join(basePath, currentPath), { withFileTypes: true });
+  // Sort for the same order (and IDs) on every file system
+  items.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
   for (const item of items) {
     const relativePath = path.join(currentPath, item.name);
@@ -228,6 +368,7 @@ function serializeRegistry (name, entries) {
     const entryBuf = Buffer.from(entryName, "utf8");
     parts.push(writeVarInt(entryBuf.length));
     parts.push(entryBuf);
+    // No data: the client loads it from the "minecraft:core" known pack
     parts.push(Buffer.from([0x00]));
   }
 
@@ -342,14 +483,29 @@ async function convert () {
       registryBuffers.push(serializeRegistry(registry, registries[registry]));
     }
   }
-  // Send biomes separately - only "plains" is actually required
+  // Entries without data must exist in the client's vanilla data
+  for (const [registry, entries] of [["worldgen/biome", biomes], ["dimension_type", dimensionTypes]]) {
+    for (const entry of entries) {
+      if (!(registries[registry] || []).includes(entry)) {
+        throw new Error(`"${entry}" isn't in the vanilla "${registry}" registry`);
+      }
+    }
+  }
+  // Send biomes separately - only the biomes that bareiron uses
   registryBuffers.push(serializeRegistry("worldgen/biome", biomes));
-  // Send dimensions separately - we only use "overworld"
-  registryBuffers.push(serializeRegistry("dimension_type", ["overworld"]));
+  // Send dimensions separately - only the dimensions that bareiron uses
+  registryBuffers.push(serializeRegistry("dimension_type", dimensionTypes));
   const fullRegistryBuffer = Buffer.concat(registryBuffers);
 
   const itemsAndBlocks = await extractItemsAndBlocks();
 
+  // Convert block names to block registry IDs for tags
+  const blockTag = names => names.map(name => {
+    if (!(name in itemsAndBlocks.blockRegistry)) throw new Error(`Unknown block "${name}" in tags`);
+    return itemsAndBlocks.blockRegistry[name];
+  });
+
+  // The client predicts mining speed from these tags
   const tagBuffer = serializeTags({
     "fluid": {
       // Water and lava, both flowing and still states
@@ -357,47 +513,79 @@ async function convert () {
       "lava": [ 3, 4 ]
     },
     "block": {
-      "mineable/pickaxe": [
-        itemsAndBlocks.blockRegistry["stone"],
-        itemsAndBlocks.blockRegistry["stone_slab"],
-        itemsAndBlocks.blockRegistry["cobblestone"],
-        itemsAndBlocks.blockRegistry["cobblestone_slab"],
-        itemsAndBlocks.blockRegistry["sandstone"],
-        itemsAndBlocks.blockRegistry["sandstone_slab"],
-        itemsAndBlocks.blockRegistry["ice"],
-        itemsAndBlocks.blockRegistry["diamond_ore"],
-        itemsAndBlocks.blockRegistry["gold_ore"],
-        itemsAndBlocks.blockRegistry["redstone_ore"],
-        itemsAndBlocks.blockRegistry["iron_ore"],
-        itemsAndBlocks.blockRegistry["coal_ore"],
-        itemsAndBlocks.blockRegistry["copper_ore"],
-        itemsAndBlocks.blockRegistry["furnace"],
-        itemsAndBlocks.blockRegistry["iron_block"],
-        itemsAndBlocks.blockRegistry["gold_block"],
-        itemsAndBlocks.blockRegistry["diamond_block"],
-        itemsAndBlocks.blockRegistry["redstone_block"],
-        itemsAndBlocks.blockRegistry["coal_block"],
-        itemsAndBlocks.blockRegistry["copper_block"]
-      ],
-      "mineable/axe": [
-        itemsAndBlocks.blockRegistry["oak_log"],
-        itemsAndBlocks.blockRegistry["oak_planks"],
-        itemsAndBlocks.blockRegistry["oak_wood"],
-        itemsAndBlocks.blockRegistry["oak_slab"],
-        itemsAndBlocks.blockRegistry["crafting_table"],
-        itemsAndBlocks.blockRegistry["chest"]
-      ],
-      "mineable/shovel": [
-        itemsAndBlocks.blockRegistry["grass_block"],
-        itemsAndBlocks.blockRegistry["dirt"],
-        itemsAndBlocks.blockRegistry["sand"],
-        itemsAndBlocks.blockRegistry["snow"],
-        itemsAndBlocks.blockRegistry["snow_block"],
-        itemsAndBlocks.blockRegistry["mud"]
-      ],
-      "leaves": [
-        itemsAndBlocks.blockRegistry["oak_leaves"]
-      ]
+      "mineable/pickaxe": blockTag([
+        "stone",
+        "stone_slab",
+        "cobblestone",
+        "cobblestone_slab",
+        "sandstone",
+        "sandstone_slab",
+        "ice",
+        "diamond_ore",
+        "gold_ore",
+        "redstone_ore",
+        "iron_ore",
+        "coal_ore",
+        "copper_ore",
+        "furnace",
+        "iron_block",
+        "gold_block",
+        "diamond_block",
+        "redstone_block",
+        "coal_block",
+        "copper_block",
+        // Nether, stronghold and End blocks
+        "netherrack",
+        "nether_quartz_ore",
+        "nether_gold_ore",
+        "ancient_debris",
+        "crimson_nylium",
+        "warped_nylium",
+        "basalt",
+        "polished_basalt",
+        "blackstone",
+        "gilded_blackstone",
+        "polished_blackstone_bricks",
+        "cracked_polished_blackstone_bricks",
+        "magma_block",
+        "obsidian",
+        "crying_obsidian",
+        "nether_bricks",
+        "nether_brick_fence",
+        "nether_brick_stairs",
+        "spawner",
+        "bone_block",
+        "stone_bricks",
+        "mossy_stone_bricks",
+        "cracked_stone_bricks",
+        "chiseled_stone_bricks",
+        "iron_bars",
+        "end_stone",
+        "end_stone_bricks"
+      ]),
+      "mineable/axe": blockTag([
+        "oak_log",
+        "oak_planks",
+        "oak_wood",
+        "oak_slab",
+        "crafting_table",
+        "chest",
+        "crimson_stem",
+        "warped_stem"
+      ]),
+      "mineable/shovel": blockTag([
+        "grass_block",
+        "dirt",
+        "sand",
+        "snow",
+        "snow_block",
+        "mud",
+        "soul_sand",
+        "soul_soil"
+      ]),
+      "leaves": blockTag([
+        "oak_leaves"
+      ])
     },
     "item": {
       "planks": [
@@ -408,28 +596,30 @@ async function convert () {
 
   const networkBlockPalette = toVarIntBuffer(Object.values(itemsAndBlocks.palette));
 
+  // Everything here is read-only, so it's declared const. On the ESP32
+  // this keeps it in flash instead of RAM.
   const sourceCode = `\
 #include <stdint.h>
 #include "registries.h"
 
 // Binary contents of required "Registry Data" packets
-uint8_t registries_bin[] = {
+const uint8_t registries_bin[] = {
 ${toCArray(fullRegistryBuffer)}
 };
 // Binary contents of "Update Tags" packets
-uint8_t tags_bin[] = {
+const uint8_t tags_bin[] = {
 ${toCArray(tagBuffer)}
 };
 
 // Block palette
-uint16_t block_palette[] = { ${Object.values(itemsAndBlocks.palette).join(", ")} };
+const uint16_t block_palette[] = { ${Object.values(itemsAndBlocks.palette).join(", ")} };
 // Block palette as VarInt buffer
-uint8_t network_block_palette[] = {
+const uint8_t network_block_palette[] = {
 ${toCArray(networkBlockPalette)}
 };
 
 // Block-to-item mapping
-uint16_t B_to_I[] = { ${itemsAndBlocks.mappingWithOverrides.join(", ")} };
+const uint16_t B_to_I[] = { ${itemsAndBlocks.mappingWithOverrides.join(", ")} };
 // Item-to-block mapping
 uint8_t I_to_B (uint16_t item) {
   switch (item) {
@@ -447,12 +637,12 @@ uint8_t I_to_B (uint16_t item) {
 #include <stdint.h>
 
 // Binary packet data (${fullRegistryBuffer.length + tagBuffer.length} bytes total)
-extern uint8_t registries_bin[${fullRegistryBuffer.length}];
-extern uint8_t tags_bin[${tagBuffer.length}];
+extern const uint8_t registries_bin[${fullRegistryBuffer.length}];
+extern const uint8_t tags_bin[${tagBuffer.length}];
 
-extern uint16_t block_palette[256]; // Block palette
-extern uint8_t network_block_palette[${networkBlockPalette.length}]; // Block palette as VarInt buffer
-extern uint16_t B_to_I[256]; // Block-to-item mapping
+extern const uint16_t block_palette[256]; // Block palette
+extern const uint8_t network_block_palette[${networkBlockPalette.length}]; // Block palette as VarInt buffer
+extern const uint16_t B_to_I[256]; // Block-to-item mapping
 uint8_t I_to_B (uint16_t item); // Item-to-block mapping
 
 // Block identifiers
@@ -463,6 +653,9 @@ ${Object.entries(itemsAndBlocks.items).map(c => `#define I_${c[0]} ${c[1]}`).joi
 
 // Biome identifiers
 ${biomes.map((c, i) => `#define W_${c} ${i}`).join("\n")}
+
+// Dimension type identifiers
+${dimensionTypes.map((c, i) => `#define DIM_${c} ${i}`).join("\n")}
 
 // Damage type identifiers
 ${registries["damage_type"].map((c, i) => `#define D_${c} ${i}`).join("\n")}
@@ -476,4 +669,7 @@ ${registries["damage_type"].map((c, i) => `#define D_${c} ${i}`).join("\n")}
 
 }
 
-convert().catch(console.error);
+convert().catch(err => {
+  console.error(err);
+  process.exitCode = 1;
+});

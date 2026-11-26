@@ -36,6 +36,28 @@
 // Server game mode: 0 - survival; 1 - creative; 2 - adventure; 3 - spectator
 #define GAMEMODE 0
 
+// Difficulty: 0 - peaceful; 1 - easy; 2 - normal; 3 - hard. Scales hostile
+// mob damage like vanilla (a zombie hits for 2.5 / 3 / 4.5 health points).
+// Peaceful has no hostile mobs. Owners can change it with !difficulty
+// (until the next restart).
+#define DIFFICULTY 1
+
+// Zombie attack damage on normal difficulty, in health points (vanilla: 3)
+#define ZOMBIE_ATTACK_DAMAGE 3
+
+// If true, players keep their items when they die. Otherwise everything
+// they carry vanishes (there are no dropped items). Owners can toggle it
+// with !keepinv (until the next restart).
+#define KEEP_INVENTORY false
+
+// Knockback from a melee hit, in blocks per vanilla tick (50 ms): sideways
+// away from the attacker, and upward if on the ground (vanilla: 0.4, 0.36)
+#define KNOCKBACK_HORIZONTAL 0.4f
+#define KNOCKBACK_VERTICAL 0.36f
+
+// How long a shield has to be raised before it blocks (vanilla: 0.25 s)
+#define SHIELD_DELAY_SECONDS 0.25f
+
 // Max render distance, determines how many chunks to send
 // Minecraft usernames allowed to use owner commands (!help in chat), comma-separated
 // Only these Minecraft usernames may join, comma-separated. Comment out to allow anyone.
@@ -52,8 +74,11 @@
 
 #define VIEW_DISTANCE 2
 
-// Time between server ticks in microseconds (default = 1s)
-#define TIME_BETWEEN_TICKS 1000000
+// Time between server ticks in microseconds. 100 ms = 10 ticks per second,
+// often enough for mobs to move smoothly. Tick counters are scaled by
+// TICKS_PER_SECOND and world time follows the clock, so regen, damage,
+// eating, attack cooldown and day length don't depend on this.
+#define TIME_BETWEEN_TICKS 100000
 
 // Calculated from TIME_BETWEEN_TICKS
 #define TICKS_PER_SECOND ((float)1000000 / TIME_BETWEEN_TICKS)

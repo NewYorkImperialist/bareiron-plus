@@ -60,6 +60,9 @@ int sc_systemChat (int client_fd, char* message, uint16_t len);
 int sc_entityEvent (int client_fd, int entity_id, uint8_t status);
 int sc_removeEntity (int client_fd, int entity_id);
 int sc_pickupItem (int client_fd, int collected, int collector, uint8_t count);
+int sc_changeDifficulty (int client_fd, uint8_t level);
+int sc_setEntityVelocity (int client_fd, int id, int16_t vx, int16_t vy, int16_t vz);
+int sc_entitySoundEffect (int client_fd, int sound_id, uint8_t category, int entity_id, float volume, float pitch);
 int sc_registries (int client_fd);
 
 #endif

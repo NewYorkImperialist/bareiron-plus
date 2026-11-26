@@ -42,6 +42,7 @@
 #include "registries.h"
 #include "procedures.h"
 #include "serialize.h"
+#include "tunnel.h"
 
 /**
  * Routes an incoming packet to its packet handler or procedure.
@@ -132,6 +133,8 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         writeByte(client_fd, 9);
         writeByte(client_fd, 0x01);
         writeUint64(client_fd, readUint64(client_fd));
+        // Send it now: closing the connection discards anything still buffered
+        flush_send();
         // Close connection after this
         recv_count = 0;
         return;
@@ -170,7 +173,7 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
 
         // Send information about all other entities (mobs):
         // Use a random number for the first half of the UUID
-        uint8_t uuid[16];
+        uint8_t uuid[16] = { 0 };
         uint32_t r = fast_rand();
         memcpy(uuid, &r, 4);
         // Send allocated living mobs, use ID for second half of UUID
@@ -181,7 +184,7 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
           // For more info on the arguments here, see the spawnMob function
           sc_spawnEntity(
             client_fd, -2 - i, uuid,
-            mob_data[i].type, mob_data[i].x, mob_data[i].y, mob_data[i].z,
+            mob_data[i].type, (double)mob_data[i].x + 0.5, mob_data[i].y, (double)mob_data[i].z + 0.5,
             0, 0
           );
           broadcastMobMetadata(client_fd, -2 - i);
@@ -337,10 +340,10 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         if (x < 0) cx -= 1;
         if (z < 0) cz -= 1;
         // Determine the player's chunk coordinates
-        short _x = (cx < 0 ? cx - 16 : cx) / 16, _z = (cz < 0 ? cz - 16 : cz) / 16;
+        short _x = div_floor(cx, 16), _z = div_floor(cz, 16);
         // Calculate distance between previous and current chunk coordinates
-        short dx = _x - (player->x < 0 ? player->x - 16 : player->x) / 16;
-        short dz = _z - (player->z < 0 ? player->z - 16 : player->z) / 16;
+        short dx = _x - div_floor(player->x, 16);
+        short dz = _z - div_floor(player->z, 16);
 
         // Prevent players from leaving the world
         if (cy < 0) {
@@ -484,9 +487,22 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
 }
 
 #ifdef ESP_PLATFORM
+#ifndef TUNNEL_ENABLED
 // WireGuard send counters for [STATS]. Real values come from
 // patches/esp_wireguard-stats-counters.patch; these zeros are the fallback.
 __attribute__((weak)) volatile uint32_t wg_tx_ok = 0, wg_tx_fail = 0, wg_tx_nomem = 0;
+#endif
+
+// Starts a new window for the lowest-free-heap reading in [STATS].
+// IDF 5.5 simply restarts the window when monitoring is already active,
+// even though the header says that call fails, so stop and start again
+// if a later version ever does. The first call allocates a small array.
+static void restartHeapWindow () {
+  if (heap_caps_monitor_local_minimum_free_size_start() != ESP_OK) {
+    heap_caps_monitor_local_minimum_free_size_stop();
+    heap_caps_monitor_local_minimum_free_size_start();
+  }
+}
 #endif
 
 int main () {
@@ -523,6 +539,8 @@ int main () {
     client_states[i * 2] = -1;
     player_data[i].client_fd = -1;
   }
+  // Lets disconnectClient free a slot even when it only has a copy of the fd
+  registerClientSlots(clients);
 
   // Create server TCP socket
   int server_fd, opt = 1;
@@ -579,6 +597,14 @@ int main () {
   // Track time of last server tick (in microseconds)
   int64_t last_tick_time = get_program_time();
 
+  #ifdef ESP_PLATFORM
+  // [STATS] shows the lowest free heap since its previous line. While that
+  // window is active, esp_get_minimum_free_heap_size() only covers the
+  // window too, so the all-time low is tracked here, starting from boot.
+  size_t heap_min_all = esp_get_minimum_free_heap_size();
+  restartHeapWindow();
+  #endif
+
   /**
    * Cycles through all connected clients, handling one packet at a time
    * from each player. With every iteration, attempts to accept a new
@@ -608,10 +634,35 @@ int main () {
         // Outgoing data is already batched in send_all, so Nagle only adds delay.
         int nodelay = 1;
         setsockopt(clients[i], IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
+        // Direct connections are never the proxy, even if this fd number
+        // last belonged to a relay connection
+        setTrusted(clients[i], false);
         client_count ++;
       }
       break;
     }
+
+    #ifdef TUNNEL_ENABLED
+    // Players arriving through the relay tunnel (see tunnel.c). They come
+    // from Velocity, which verified their accounts, so they're trusted.
+    int relay_fd = tunnelPoll();
+    if (relay_fd != -1) {
+      int i = 0;
+      while (i < MAX_PLAYERS && clients[i] != -1) i ++;
+      if (i == MAX_PLAYERS) {
+        printf("[TUNNEL] No free client slot, closing fd %d\n", relay_fd);
+        close(relay_fd);
+      } else {
+        // Already non-blocking (set up in tunnel.c)
+        clients[i] = relay_fd;
+        printf("New client via relay, fd: %d\n", relay_fd);
+        int nodelay = 1;
+        setsockopt(relay_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        setTrusted(relay_fd, true);
+        client_count ++;
+      }
+    }
+    #endif
 
     // Look for valid connected clients
     client_index ++;
@@ -623,20 +674,36 @@ int main () {
     if (time_since_last_tick > TIME_BETWEEN_TICKS) {
       int64_t tick_start = get_program_time();
       handleServerTick(time_since_last_tick);
-      last_tick_time = get_program_time();
+      // Ticks run on a fixed schedule, so the time spent inside a tick doesn't
+      // stretch the interval. Ticks that came late (e.g. while a chunk was
+      // being sent) are made up back to back, so tick-counted timers keep
+      // real time, but never more than one second's worth.
+      last_tick_time += TIME_BETWEEN_TICKS;
+      if (tick_start - last_tick_time > 1000000) last_tick_time = tick_start;
       #ifdef ESP_PLATFORM
       static int64_t stat_time = 0, tick_max = 0;
-      int64_t tick_us = last_tick_time - tick_start;
-      if (tick_us > tick_max) tick_max = tick_us;
-      if (last_tick_time - stat_time > 5000000) {
-        stat_time = last_tick_time;
+      int64_t tick_end = get_program_time();
+      if (tick_end - tick_start > tick_max) tick_max = tick_end - tick_start;
+      if (tick_end - stat_time > 5000000) {
+        stat_time = tick_end;
         wifi_ap_record_t ap; int rssi = 0;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) rssi = ap.rssi;
-        printf("[STATS] players=%d heap=%u minheap=%u largest=%u tick_max_ms=%lld blocks=%d/%d rssi=%d wg_ok=%lu wg_fail=%lu wg_nomem=%lu\n",
-          client_count, (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
+        // low5s: lowest free heap since the previous line; stack: bytes of
+        // this task's stack that have never been used
+        size_t heap_low = heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT);
+        if (heap_low < heap_min_all) heap_min_all = heap_low;
+        printf("[STATS] players=%d heap=%u minheap=%u low5s=%u largest=%u tick_max_ms=%lld blocks=%d/%d rssi=%d stack=%u",
+          client_count, (unsigned)esp_get_free_heap_size(), (unsigned)heap_min_all, (unsigned)heap_low,
           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
           tick_max / 1000, block_changes_count, MAX_BLOCK_CHANGES, rssi,
+          (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        #ifdef TUNNEL_ENABLED
+        printf(" spares=%d\n", tunnelSpareCount());
+        #else
+        printf(" wg_ok=%lu wg_fail=%lu wg_nomem=%lu\n",
           (unsigned long)wg_tx_ok, (unsigned long)wg_tx_fail, (unsigned long)wg_tx_nomem);
+        #endif
+        restartHeapWindow();
         tick_max = 0;
       }
       #endif
@@ -659,7 +726,7 @@ int main () {
 
     // Check if at least 2 bytes are available for reading
     #ifdef _WIN32
-    recv_count = recv(client_fd, recv_buffer, 2, MSG_PEEK);
+    recv_count = peek_recv(client_fd, recv_buffer, 2);
     if (recv_count == 0) {
       disconnectClient(&clients[client_index], 1);
       continue;
@@ -674,7 +741,7 @@ int main () {
       }
     }
     #else
-    recv_count = recv(client_fd, &recv_buffer, 2, MSG_PEEK);
+    recv_count = peek_recv(client_fd, recv_buffer, 2);
     if (recv_count < 2) {
       if (recv_count == 0 || (recv_count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
         disconnectClient(&clients[client_index], 1);
@@ -776,7 +843,9 @@ void bareiron_main (void *pvParameters) {
   vTaskDelete(NULL);
 }
 
-#ifdef WG_ENDPOINT
+// WireGuard is the fallback for when TUNNEL_HOST isn't set. The relay
+// tunnel (tunnel.c) replaces it, and needs neither WireGuard nor SNTP.
+#if defined(WG_ENDPOINT) && !defined(TUNNEL_ENABLED)
 #include "esp_wireguard.h"
 #include "esp_netif_sntp.h"
 
@@ -821,12 +890,21 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
     esp_wifi_connect();
   } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
     printf("Got IP, starting server...\n\n");
-    #ifdef WG_ENDPOINT
+    #if defined(WG_ENDPOINT) && !defined(TUNNEL_ENABLED)
       static int wg_started = false;
       if (!wg_started) { wg_started = true; wireguard_start(); }
     #endif
-    // Run the game on core 1; WiFi, lwIP and WireGuard encryption use core 0
-    xTaskCreatePinnedToCore(bareiron_main, "bareiron", 4096, NULL, 5, NULL, 1);
+    // Run the game on core 1; WiFi, lwIP and WireGuard encryption use core 0.
+    // The 6 KB stack leaves headroom for deep packet handlers and the
+    // tunnel's HMAC; [STATS] stack= shows how much was never touched.
+    // GOT_IP fires again after every WiFi reconnect. Starting a second game
+    // task would fail to bind the port and exit(), rebooting the board, so
+    // the game is started once; its sockets recover on their own.
+    static int game_started = false;
+    if (!game_started) {
+      game_started = true;
+      xTaskCreatePinnedToCore(bareiron_main, "bareiron", 6144, NULL, 5, NULL, 1);
+    }
   }
 }
 

@@ -1,6 +1,8 @@
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+# app_main only starts WiFi and returns. Its stack is allocated at early boot,
+# when heap is scarcest; 16 KB there caused an idle task stack assert loop.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
 CONFIG_ESP_NETIF_BRIDGE_EN=y
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=14400
 CONFIG_LWIP_TCP_WND_DEFAULT=11520
@@ -8,9 +10,14 @@ CONFIG_LWIP_TCP_WND_DEFAULT=11520
 # default mailbox of 6 the socket fills while chunks are sending, lwIP refuses
 # data, and the relay backs off for seconds-to-minutes (laggy digs/movement).
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
-CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+# The listening socket, 2 relay tunnel spares and the players (default is 10)
+CONFIG_LWIP_MAX_SOCKETS=16
 # Several time servers: WireGuard handshakes carry a timestamp, and if the
 # clock never syncs the relay rejects the tunnel after a reboot.
 CONFIG_LWIP_SNTP_MAX_SERVERS=3
 # Keep networking (and WireGuard encryption) on core 0; the game runs on core 1
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+# The board has 4 MB of flash and partitions.csv uses all of it (LittleFS ends
+# at 0x400000). The default of 2 MB only worked because the upload tool patches
+# the real size into the image header.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

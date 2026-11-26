@@ -18,6 +18,34 @@
 
 int client_states[MAX_PLAYERS * 2];
 
+// Game rules owners can change at runtime (!difficulty, !keepinv)
+uint8_t difficulty = DIFFICULTY;
+uint8_t keep_inventory = KEEP_INVENTORY;
+
+/*
+ * Per-player combat state, by player_data slot. PlayerData is saved to
+ * flash as raw bytes, so its layout can't change; this lives here instead
+ * and starts over on every login and respawn. 5 bytes per player.
+ */
+#define COMBAT_ON_GROUND 0x01 // The last movement packet said "on ground"
+#define COMBAT_FALLING 0x02   // In the air and moving down (critical hits)
+#define COMBAT_BLOCKING 0x04  // Holding up a shield...
+#define COMBAT_OFFHAND 0x08   // ...in the off hand
+#define COMBAT_HALF_HP 0x10   // Half a health point of mob damage is owed
+static struct {
+  int16_t y[MAX_PLAYERS];  // Y from the last movement packet, in 1/64 blocks
+  int8_t dy[MAX_PLAYERS];  // How much that changed Y, in 1/64 blocks
+  uint8_t flags[MAX_PLAYERS];
+  uint8_t shield_ticks[MAX_PLAYERS]; // Ticks the shield has been up (capped)
+} combat;
+
+static void resetCombatState (int p) {
+  combat.y[p] = 0;
+  combat.dy[p] = 0;
+  combat.flags[p] = COMBAT_ON_GROUND;
+  combat.shield_ticks[p] = 0;
+}
+
 void setClientState (int client_fd, int new_state) {
   // Look for a client state with a matching file descriptor
   for (int i = 0; i < MAX_PLAYERS * 2; i += 2) {
@@ -71,6 +99,25 @@ void resetPlayerData (PlayerData *player) {
   player->flags &= ~0x80;
 }
 
+// Brings a dead player back to life at world spawn. What they carried was
+// already kept or cleared when they died (see handlePlayerDeath).
+void respawnPlayer (PlayerData *player) {
+  player->health = 20;
+  player->hunger = 20;
+  player->saturation = 2500;
+  player->x = 8;
+  player->z = 8;
+  player->y = 80;
+  // Makes spawnPlayer place them on the terrain at world spawn
+  player->flags |= 0x02;
+  player->grounded_y = 0;
+  // A new life: no attack cooldown, eating, sneaking or sprinting
+  player->flags &= ~(0x01 | 0x04 | 0x08 | 0x10);
+  player->flagval_8 = 0;
+  if (!(player->flags & 0x20)) player->flagval_16 = 0;
+  resetCombatState(player - player_data);
+}
+
 // Assigns the given data to a player_data entry
 int reservePlayerData (int client_fd, uint8_t *uuid, char *name) {
 
@@ -102,6 +149,7 @@ int reservePlayerData (int client_fd, uint8_t *uuid, char *name) {
         player_data[i].visited_x[j] = 32767;
         player_data[i].visited_z[j] = 32767;
       }
+      resetCombatState(i);
       return 0;
     }
     // Search for unallocated player slots
@@ -121,6 +169,7 @@ int reservePlayerData (int client_fd, uint8_t *uuid, char *name) {
       memcpy(player_data[i].uuid, uuid, 16);
       memcpy(player_data[i].name, name, 16);
       resetPlayerData(&player_data[i]);
+      resetCombatState(i);
       player_data_count ++;
       return 0;
     }
@@ -157,12 +206,18 @@ PlayerData *getPlayerByName (int start_offset, int end_offset, uint8_t *buffer) 
 
 
 // Marks a client as disconnected and cleans up player data
+// Whether this player slot's join has been announced on the current connection
+static uint8_t join_announced[MAX_PLAYERS];
+
+static uint8_t isInPlayState (int client_fd);
+
 void handlePlayerDisconnect (int client_fd) {
   // Search for a corresponding player in the player data array
   for (int i = 0; i < MAX_PLAYERS; i ++) {
     if (player_data[i].client_fd != client_fd) continue;
     // Mark the player as being offline
     player_data[i].client_fd = -1;
+    join_announced[i] = false;
     // Prepare leave message for broadcast
     uint8_t player_name_len = strlen(player_data[i].name);
     strcpy((char *)recv_buffer, player_data[i].name);
@@ -171,6 +226,7 @@ void handlePlayerDisconnect (int client_fd) {
     for (int j = 0; j < MAX_PLAYERS; j ++) {
       if (player_data[j].client_fd == client_fd) continue;
       if (player_data[j].flags & 0x20) continue;
+      if (!isInPlayState(player_data[j].client_fd)) continue;
       // Send chat message
       sc_systemChat(player_data[j].client_fd, (char *)recv_buffer, 14 + player_name_len);
       // Remove leaving player's entity
@@ -190,6 +246,11 @@ void handlePlayerDisconnect (int client_fd) {
 // Marks a client as connected and broadcasts their data to other players
 void handlePlayerJoin (PlayerData* player) {
 
+  // Clients also send Player Loaded after every respawn: only the first
+  // one of a connection is an actual join worth announcing in chat
+  uint8_t announce = !join_announced[player - player_data];
+  join_announced[player - player_data] = true;
+
   // Prepare join message for broadcast
   uint8_t player_name_len = strlen(player->name);
   strcpy((char *)recv_buffer, player->name);
@@ -197,7 +258,9 @@ void handlePlayerJoin (PlayerData* player) {
 
   // Inform other clients (and the joining client) of the player's name and entity
   for (int i = 0; i < MAX_PLAYERS; i ++) {
-    sc_systemChat(player_data[i].client_fd, (char *)recv_buffer, 16 + player_name_len);
+    // Skip offline slots and clients still logging in (play packets kick them)
+    if (!isInPlayState(player_data[i].client_fd)) continue;
+    if (announce) sc_systemChat(player_data[i].client_fd, (char *)recv_buffer, 16 + player_name_len);
     sc_playerInfoUpdateAddPlayer(player_data[i].client_fd, *player);
     if (player_data[i].client_fd != player->client_fd) {
       sc_spawnEntityPlayer(player_data[i].client_fd, *player);
@@ -210,23 +273,40 @@ void handlePlayerJoin (PlayerData* player) {
 
 }
 
+// The main loop's client slots. Timeouts deep inside a send or receive call
+// disconnectClient with only a copy of the fd; without this, the closed fd
+// number would stay in its slot and get mixed up with the next socket that
+// reuses that number.
+static int *client_slots = NULL;
+void registerClientSlots (int *slots) {
+  client_slots = slots;
+}
+
 void disconnectClient (int *client_fd, int cause) {
-  if (*client_fd == -1) return;
-  discard_send(*client_fd);
-  clearOwnerAuth(*client_fd);
-  setFramed(*client_fd, false);
-  stopChunkQueue(*client_fd);
+  // Work on a copy: client_fd may point into client_slots, cleared below
+  int fd = *client_fd;
+  if (fd == -1) return;
+  discard_send(fd);
+  clearOwnerAuth(fd);
+  setFramed(fd, false);
+  setTrusted(fd, false);
+  stopChunkQueue(fd);
   client_count --;
-  setClientState(*client_fd, STATE_NONE);
-  handlePlayerDisconnect(*client_fd);
+  setClientState(fd, STATE_NONE);
+  handlePlayerDisconnect(fd);
   #ifdef _WIN32
-  closesocket(*client_fd);
-  printf("Disconnected client %d, cause: %d, errno: %d\n", *client_fd, cause, WSAGetLastError());
+  closesocket(fd);
+  printf("Disconnected client %d, cause: %d, errno: %d\n", fd, cause, WSAGetLastError());
   #else
-  close(*client_fd);
-  printf("Disconnected client %d, cause: %d, errno: %d\n\n", *client_fd, cause, errno);
+  close(fd);
+  printf("Disconnected client %d, cause: %d, errno: %d\n\n", fd, cause, errno);
   #endif
   *client_fd = -1;
+  if (client_slots) {
+    for (int i = 0; i < MAX_PLAYERS; i ++) {
+      if (client_slots[i] == fd) client_slots[i] = -1;
+    }
+  }
 }
 
 uint8_t serverSlotToClientSlot (int window_id, uint8_t slot) {
@@ -419,6 +499,9 @@ void spawnPlayer (PlayerData *player) {
     spawn_yaw = player->yaw * 180 / 127;
     spawn_pitch = player->pitch * 90 / 127;
   }
+
+  // A teleport is not a fall: reset the height fall damage is measured from
+  player->grounded_y = player->y;
 
   // Teleport player to spawn coordinates (first pass)
   sc_synchronizePlayerPosition(player->client_fd, spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch);
@@ -630,10 +713,15 @@ uint8_t makeBlockChange (short x, uint8_t y, short z, uint8_t block) {
       block_changes[i].y == y &&
       block_changes[i].z == z
     ) {
+      // Last entry touched by this change, so all of it gets saved
+      int last = i;
       #ifdef ALLOW_CHESTS
-      // When replacing chests, clear following 14 entries too (item data)
+      // When replacing chests, clear following 14 entries too (item data).
+      // They must be saved as well: otherwise the old item bytes come back
+      // from flash after a reboot and load as random block changes.
       if (block_changes[i].block == B_chest) {
         for (int j = 1; j < 15; j ++) block_changes[i + j].block = 0xFF;
+        last = i + 14;
       }
       #endif
       if (is_base_block) block_changes[i].block = 0xFF;
@@ -645,7 +733,7 @@ uint8_t makeBlockChange (short x, uint8_t y, short z, uint8_t block) {
           block_changes[i].block = 0xFF;
           if (first_gap > i) first_gap = i;
           #ifndef DISK_SYNC_BLOCKS_ON_INTERVAL
-          writeBlockChangesToDisk(i, i);
+          writeBlockChangesToDisk(i, last);
           #endif
           break;
         }
@@ -653,7 +741,7 @@ uint8_t makeBlockChange (short x, uint8_t y, short z, uint8_t block) {
         block_changes[i].block = block;
       }
       #ifndef DISK_SYNC_BLOCKS_ON_INTERVAL
-      writeBlockChangesToDisk(i, i);
+      writeBlockChangesToDisk(i, last);
       #endif
       return 0;
     }
@@ -742,6 +830,10 @@ uint16_t getMiningResult (uint16_t held_item, uint8_t block) {
       if (r < 214748364) return I_oak_sapling; // 5%
       return 0;
       break;
+
+    case B_gravel:
+      // Always flint (vanilla: 10%), it's needed for flint and steel
+      return I_flint;
 
     case B_stone:
     case B_cobblestone:
@@ -975,7 +1067,8 @@ uint8_t getItemStackSize (uint16_t item) {
     item == I_diamond_hoe ||
     item == I_netherite_hoe ||
     // Shears
-    item == I_shears
+    item == I_shears ||
+    item == I_shield
   ) return 1;
 
   if (
@@ -1252,6 +1345,23 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
     // Reset eating timer and clear eating flag
     player->flagval_16 = 0;
     player->flags &= ~0x10;
+    // Also sent when a raised shield is lowered
+    stopBlocking(player, -1);
+  }
+
+  // Swap the items in the main hand and off hand (F key). The client
+  // doesn't do this on its own, it waits for the new slot contents.
+  if (action == 6) {
+    uint16_t item = player->inventory_items[player->hotbar];
+    uint8_t count = player->inventory_count[player->hotbar];
+    player->inventory_items[player->hotbar] = player->inventory_items[40];
+    player->inventory_count[player->hotbar] = player->inventory_count[40];
+    player->inventory_items[40] = item;
+    player->inventory_count[40] = count;
+    stopBlocking(player, -1);
+    sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), player->inventory_count[player->hotbar], player->inventory_items[player->hotbar]);
+    sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, 40), player->inventory_count[40], player->inventory_items[40]);
+    return;
   }
 
   // Ignore further actions not pertaining to mining blocks
@@ -1467,7 +1577,125 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
 
 }
 
+// Mobs walk one block every WALK_STEP_TICKS ticks (2.5 blocks per second).
+// Panicking passive mobs run one block every PANIC_STEP_TICKS ticks (5 blocks
+// per second at 10 ticks per second). At 1 tick per second, both are 1 tick.
+#define WALK_STEP_TICKS (TICKS_PER_SECOND * 2 / 5 >= 1 ? (uint32_t)(TICKS_PER_SECOND * 2 / 5) : 1)
+#define PANIC_STEP_TICKS (TICKS_PER_SECOND >= 4 ? (uint32_t)(TICKS_PER_SECOND / 4) : 1)
+
+/*
+ * Smooth mob movement. The server moves mobs a whole block at a time, but
+ * players are sent a "rendered" position that glides toward the mob's block
+ * a little every tick, so mobs walk instead of jumping from block to block.
+ * The glide speed matches the step rate above, so a walking mob's rendered
+ * position arrives just as it takes its next step.
+ */
+static struct {
+  float x[MAX_MOBS], y[MAX_MOBS], z[MAX_MOBS]; // Position last sent to players
+  uint8_t yaw[MAX_MOBS];   // Direction the mob faces, 256 steps per turn
+  uint8_t flags[MAX_MOBS]; // 0x01 - valid, 0x02 - yaw changed since last sent
+} mob_render;
+
+static uint8_t isPassiveMob (uint8_t type) {
+  return (
+    type == 25 || // Chicken
+    type == 28 || // Cow
+    type == 95 || // Pig
+    type == 106 // Sheep
+  );
+}
+
+// Whether this client can be sent entity packets. Players get a client_fd
+// at login, but play packets sent during login or configuration break the
+// connection, so wait for the play state.
+static uint8_t isInPlayState (int client_fd) {
+  return client_fd != -1 && getClientState(client_fd) == STATE_PLAY;
+}
+
+// Places a mob's rendered position at its current block
+static void resetMobRender (int i) {
+  mob_render.x[i] = mob_data[i].x + 0.5f;
+  mob_render.y[i] = mob_data[i].y;
+  mob_render.z[i] = mob_data[i].z + 0.5f;
+  mob_render.yaw[i] = 0;
+  mob_render.flags[i] = 0x01;
+}
+
+// Moves `from` toward `to` by at most `step`
+static float approach (float from, float to, float step) {
+  if (to > from + step) return from + step;
+  if (to < from - step) return from - step;
+  return to;
+}
+
+// Moves each mob's rendered position toward its block and sends the new
+// positions to all players. Called at the end of every server tick.
+static void broadcastMobMovement () {
+
+  // What to send for each mob: 0x01 - position, 0x02 - head rotation
+  uint8_t send[MAX_MOBS];
+  uint8_t sending = false;
+
+  for (int i = 0; i < MAX_MOBS; i ++) {
+    send[i] = 0;
+    // Skip free slots and dying mobs (their Y coordinate is a timer)
+    if (mob_data[i].type == 0 || (mob_data[i].data & 31) == 0) continue;
+    if (!(mob_render.flags[i] & 0x01)) resetMobRender(i);
+
+    float x = mob_render.x[i], y = mob_render.y[i], z = mob_render.z[i];
+    float tx = mob_data[i].x + 0.5f, ty = mob_data[i].y, tz = mob_data[i].z + 0.5f;
+
+    if ((tx - x) * (tx - x) + (ty - y) * (ty - y) + (tz - z) * (tz - z) > 16.0f) {
+      // More than 4 blocks off, jump straight there
+      x = tx; y = ty; z = tz;
+    } else {
+      // Glide by up to one step per axis: walking speed, or running
+      // speed for passive mobs that are panicking
+      uint8_t panic = (mob_data[i].data >> 6) & 3;
+      float step = (isPassiveMob(mob_data[i].type) && panic)
+        ? 1.0f / PANIC_STEP_TICKS
+        : 1.0f / WALK_STEP_TICKS;
+      x = approach(x, tx, step);
+      y = approach(y, ty, step);
+      z = approach(z, tz, step);
+    }
+
+    if (x != mob_render.x[i] || y != mob_render.y[i] || z != mob_render.z[i]) send[i] |= 0x01;
+    // The teleport packet carries the body yaw, so send it along with the head yaw
+    if (mob_render.flags[i] & 0x02) send[i] |= 0x03;
+    if (send[i]) sending = true;
+
+    mob_render.x[i] = x;
+    mob_render.y[i] = y;
+    mob_render.z[i] = z;
+    mob_render.flags[i] &= ~0x02;
+  }
+
+  if (!sending) return;
+
+  // Go player by player, so that each player's packets get sent together
+  for (int j = 0; j < MAX_PLAYERS; j ++) {
+    if (!isInPlayState(player_data[j].client_fd)) continue;
+    for (int i = 0; i < MAX_MOBS; i ++) {
+      if (!send[i]) continue;
+      // Stop if the player got disconnected while sending
+      int client_fd = player_data[j].client_fd;
+      if (client_fd == -1) break;
+      sc_teleportEntity(
+        client_fd, -2 - i,
+        mob_render.x[i], mob_render.y[i], mob_render.z[i],
+        mob_render.yaw[i] * 360.0f / 256.0f, 0
+      );
+      if (send[i] & 0x02) sc_setHeadRotation(client_fd, -2 - i, mob_render.yaw[i]);
+    }
+  }
+
+}
+
 void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health) {
+
+  // Peaceful difficulty has no hostile mobs
+  if (difficulty == 0 && !isPassiveMob(type)) return;
 
   for (int i = 0; i < MAX_MOBS; i ++) {
     // Look for type 0 (unallocated)
@@ -1479,16 +1707,17 @@ void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health) {
     mob_data[i].y = y;
     mob_data[i].z = z;
     mob_data[i].data = health & 31;
+    resetMobRender(i);
 
     // Forge a UUID from a random number and the mob's index
-    uint8_t uuid[16];
+    uint8_t uuid[16] = { 0 };
     uint32_t r = fast_rand();
     memcpy(uuid, &r, 4);
     memcpy(uuid + 4, &i, 4);
 
     // Broadcast entity creation to all players
     for (int j = 0; j < MAX_PLAYERS; j ++) {
-      if (player_data[j].client_fd == -1) continue;
+      if (!isInPlayState(player_data[j].client_fd)) continue;
       sc_spawnEntity(
         player_data[j].client_fd,
         -2 - i, // Use negative IDs to avoid conflicts with player IDs
@@ -1552,12 +1781,278 @@ void interactEntity (int entity_id, int interactor_id) {
   }
 }
 
+/*
+ * Combat helpers. Directions are byte angles like mob yaw: 256 steps per
+ * turn, 0 facing +Z (south), 64 facing -X (west), 128 -Z, 192 +X.
+ */
+
+// sound_event registry IDs (notchian/generated/reports/registries.json)
+#define SOUND_PLAYER_ATTACK_CRIT 1165
+#define SOUND_SHIELD_BLOCK 1298
+// Sound category for sounds made by players
+#define SOUND_CATEGORY_PLAYERS 7
+
+// Ticks a shield has to be up before it blocks, rounded up
+#define SHIELD_DELAY_TICKS ((uint8_t)(SHIELD_DELAY_SECONDS * TICKS_PER_SECOND + 0.999f))
+
+static int signOf (int v) {
+  return (v > 0) - (v < 0);
+}
+
+// A player's yaw (stored as -127..127 for -180..180 degrees) as a byte angle
+static uint8_t playerYaw (PlayerData *player) {
+  return (uint8_t)(player->yaw * 128 / 127);
+}
+
+// The nearest of the 8 directions a byte angle points to, as -1, 0 or 1
+// on each axis
+static void yawToStep (uint8_t yaw, int *dx, int *dz) {
+  static const int8_t step_x[8] = { 0, -1, -1, -1, 0, 1, 1, 1 };
+  static const int8_t step_z[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
+  uint8_t sector = (uint8_t)(yaw + 16) / 32;
+  *dx = step_x[sector];
+  *dz = step_z[sector];
+}
+
+// The byte angle of a direction given as -1, 0 or 1 on each axis
+static uint8_t stepToYaw (int dx, int dz) {
+  static const uint8_t yaw[9] = { 96, 64, 32, 128, 0, 0, 160, 192, 224 };
+  return yaw[(dx + 1) * 3 + (dz + 1)];
+}
+
+static uint8_t isLava (uint8_t block) {
+  return block >= B_lava && block < B_lava + 4;
+}
+
+// Tracks whether a player is on the ground or falling, from their movement
+// packets. y is only given when has_y is set.
+void updatePlayerMotion (int client_fd, uint8_t has_y, double y, uint8_t on_ground) {
+  PlayerData *player;
+  if (getPlayerData(client_fd, &player)) return;
+  int p = player - player_data;
+  if (has_y) {
+    double fy = y * 64;
+    if (fy > 32767) fy = 32767;
+    if (fy < -32768) fy = -32768;
+    int dy = (int)fy - combat.y[p];
+    combat.y[p] = (int16_t)fy;
+    combat.dy[p] = dy > 127 ? 127 : (dy < -127 ? -127 : dy);
+    // Falling means moving down; the way up of a jump doesn't count
+    if (dy < 0) combat.flags[p] |= COMBAT_FALLING;
+    else if (dy > 0) combat.flags[p] &= ~COMBAT_FALLING;
+  }
+  if (on_ground) combat.flags[p] = (combat.flags[p] | COMBAT_ON_GROUND) & ~COMBAT_FALLING;
+  else combat.flags[p] &= ~COMBAT_ON_GROUND;
+}
+
+// Vanilla critical hit: the attacker is falling (in the air and moving
+// down), isn't sprinting and isn't in water
+static uint8_t isCriticalHit (PlayerData *player) {
+  if (!(combat.flags[player - player_data] & COMBAT_FALLING)) return false;
+  if (player->flags & 0x08) return false;
+  uint8_t block = getBlockAt(player->x, player->y, player->z);
+  return !(block >= B_water && block < B_water + 8);
+}
+
+// Raises a shield if the player holds one in that hand (0 main, 1 off).
+// Returns whether they did.
+uint8_t startBlocking (PlayerData *player, uint8_t hand) {
+  uint8_t slot = hand ? 40 : player->hotbar;
+  if (player->inventory_items[slot] != I_shield || player->inventory_count[slot] == 0) return false;
+  int p = player - player_data;
+  uint8_t flags = COMBAT_BLOCKING | (hand ? COMBAT_OFFHAND : 0);
+  // If it's already up in that hand, keep counting from when it went up
+  if ((combat.flags[p] & (COMBAT_BLOCKING | COMBAT_OFFHAND)) != flags) {
+    combat.flags[p] = (combat.flags[p] & ~COMBAT_OFFHAND) | flags;
+    combat.shield_ticks[p] = 0;
+  }
+  return true;
+}
+
+// Lowers the player's shield if it's up in the given hand (-1 for either)
+void stopBlocking (PlayerData *player, int hand) {
+  int p = player - player_data;
+  if (!(combat.flags[p] & COMBAT_BLOCKING)) return;
+  if (hand != -1 && hand != !!(combat.flags[p] & COMBAT_OFFHAND)) return;
+  combat.flags[p] &= ~(COMBAT_BLOCKING | COMBAT_OFFHAND);
+}
+
+// Whether the player's shield stops a melee hit from this attacker (a
+// player if attacker is set, otherwise a mob). Like vanilla, it has to
+// have been up for SHIELD_DELAY_SECONDS, and the attacker has to be in
+// front: within 90 degrees of where the player is looking.
+static uint8_t shieldBlocks (PlayerData *player, int attacker_id, PlayerData *attacker) {
+  int p = player - player_data;
+  if (!(combat.flags[p] & COMBAT_BLOCKING)) return false;
+  // The shield has to still be in the hand that raised it
+  uint8_t slot = (combat.flags[p] & COMBAT_OFFHAND) ? 40 : player->hotbar;
+  if (player->inventory_items[slot] != I_shield) {
+    stopBlocking(player, -1);
+    return false;
+  }
+  if (combat.shield_ticks[p] < SHIELD_DELAY_TICKS) return false;
+  // Direction from the player toward the attacker
+  uint8_t toward;
+  if (attacker != NULL) {
+    // Players look at what they hit, so they're seen from the opposite side
+    toward = playerYaw(attacker) + 128;
+  } else {
+    int m = -attacker_id - 2;
+    if (m < 0 || m >= MAX_MOBS) return false;
+    int dx = signOf(mob_data[m].x - player->x);
+    int dz = signOf(mob_data[m].z - player->z);
+    // In the same block: vanilla counts that as in front
+    if (dx == 0 && dz == 0) return true;
+    toward = stepToYaw(dx, dz);
+  }
+  int diff = (playerYaw(player) - toward) & 255;
+  if (diff > 128) diff = 256 - diff;
+  return diff <= 64;
+}
+
+// Plays the shield block sound for everyone. Clients since 1.21.5 ignore
+// entity event 29; the server plays the shield's block sound instead.
+static void playShieldBlock (PlayerData *player) {
+  float pitch = 0.8f + (fast_rand() & 255) * (0.4f / 255);
+  for (int i = 0; i < MAX_PLAYERS; i ++) {
+    if (!isInPlayState(player_data[i].client_fd)) continue;
+    sc_entitySoundEffect(player_data[i].client_fd, SOUND_SHIELD_BLOCK, SOUND_CATEGORY_PLAYERS, player->client_fd, 1.0f, pitch);
+  }
+}
+
+// Vanilla scales damage from mobs by difficulty: none on peaceful,
+// min(d / 2 + 1, d) on easy, d on normal and d * 1.5 on hard. Health is
+// in whole points here, so a leftover half point is carried over to the
+// next hit: an easy zombie hits for 2, 3, 2, 3..., just like vanilla's 2.5
+// looks on the health bar.
+static uint8_t scaleMobDamage (PlayerData *player, uint8_t damage) {
+  int p = player - player_data;
+  int half; // Damage in half points
+  if (difficulty == 0) return 0;
+  else if (difficulty == 1) half = damage + 2 < 2 * damage ? damage + 2 : 2 * damage;
+  else if (difficulty == 2) half = 2 * damage;
+  else half = 3 * damage;
+  // Healed back to full health, nothing is owed any more
+  if (player->health >= 20) combat.flags[p] &= ~COMBAT_HALF_HP;
+  if (combat.flags[p] & COMBAT_HALF_HP) half ++;
+  if (half & 1) combat.flags[p] |= COMBAT_HALF_HP;
+  else combat.flags[p] &= ~COMBAT_HALF_HP;
+  half /= 2;
+  return half > 255 ? 255 : half;
+}
+
+// Pushes a player who got hit away from the attacker, like vanilla
+// knockback: away from a mob's block, or the way an attacking player looks
+static void knockbackPlayer (PlayerData *player, int attacker_id, PlayerData *attacker) {
+  if (!isInPlayState(player->client_fd)) return;
+  int dx, dz;
+  if (attacker != NULL) {
+    yawToStep(playerYaw(attacker), &dx, &dz);
+  } else {
+    int m = -attacker_id - 2;
+    if (m < 0 || m >= MAX_MOBS || mob_data[m].type == 0) return;
+    dx = signOf(player->x - mob_data[m].x);
+    dz = signOf(player->z - mob_data[m].z);
+    // In the same block, push them the way the mob is facing
+    if (dx == 0 && dz == 0) yawToStep(mob_render.yaw[m], &dx, &dz);
+  }
+  int p = player - player_data;
+  float h = KNOCKBACK_HORIZONTAL * 8000.0f;
+  if (dx != 0 && dz != 0) h *= 0.70710678f;
+  // In the air, vanilla keeps the vertical speed, so send back the current
+  // one (1/64 block per movement packet, about one per tick, = 125/8000)
+  float vy = (combat.flags[p] & COMBAT_ON_GROUND)
+    ? KNOCKBACK_VERTICAL * 8000.0f
+    : combat.dy[p] * 125.0f;
+  sc_setEntityVelocity(player->client_fd, player->client_fd, (int16_t)(dx * h), (int16_t)vy, (int16_t)(dz * h));
+}
+
+// Whether a mob fits at this position: room for its feet and head, no lava
+static uint8_t mobFits (short x, uint8_t y, short z) {
+  uint8_t feet = getBlockAt(x, y, z), head = getBlockAt(x, y + 1, z);
+  return isPassableBlock(feet) && isPassableBlock(head) && !isLava(feet) && !isLava(head);
+}
+
+// Knocks a mob one block away from the player who hit it (the way the
+// player looks), if there's room. broadcastMobMovement glides it there.
+static void knockbackMob (int i, PlayerData *attacker) {
+  int dx, dz;
+  yawToStep(playerYaw(attacker), &dx, &dz);
+  short x = mob_data[i].x + dx, z = mob_data[i].z + dz;
+  uint8_t y = mob_data[i].y;
+  if (!mobFits(x, y, z)) return;
+  // Don't cut corners: going diagonally needs both sides open too
+  if (dx != 0 && dz != 0 && (
+    !mobFits(mob_data[i].x + dx, y, mob_data[i].z) ||
+    !mobFits(mob_data[i].x, y, mob_data[i].z + dz)
+  )) return;
+  // Don't push it into another mob
+  for (int j = 0; j < MAX_MOBS; j ++) {
+    if (j == i || mob_data[j].type == 0) continue;
+    if (mob_data[j].x == x && mob_data[j].z == z && abs((int)mob_data[j].y - (int)y) < 2) return;
+  }
+  // Step down if there's nothing to stand on, like walking mobs do
+  uint8_t below = getBlockAt(x, y - 1, z);
+  if (isPassableBlock(below) && !isLava(below)) y --;
+  mob_data[i].x = x;
+  mob_data[i].y = y;
+  mob_data[i].z = z;
+}
+
+// A player died. Unless keepInventory is on, everything they carry is gone:
+// inventory, armor, off hand, crafting grid and the item on the cursor.
+// Nothing drops, the items just vanish.
+static void handlePlayerDeath (PlayerData *player) {
+  int client_fd = player->client_fd;
+  uint8_t in_play = isInPlayState(client_fd);
+  resetCombatState(player - player_data);
+  // flagval_16 and flagval_8 hold the cursor item, unless a timer uses them
+  uint16_t cursor_item = 0;
+  uint8_t cursor_count = 0;
+  if (!(player->flags & (0x01 | 0x10 | 0x20))) {
+    cursor_item = player->flagval_16;
+    cursor_count = player->flagval_8;
+  }
+  // Stop the attack cooldown and eating timers as well
+  player->flags &= ~(0x01 | 0x10);
+  player->flagval_8 = 0;
+  if (!(player->flags & 0x20)) player->flagval_16 = 0;
+
+  if (keep_inventory) {
+    // Respawning clears the crafting grid, so put it and the cursor item
+    // back in the inventory (with flag 0x80, craft_items is a chest pointer)
+    if (in_play && !(player->flags & 0x80)) {
+      for (int i = 0; i < 9; i ++) givePlayerItem(player, player->craft_items[i], player->craft_count[i]);
+    }
+    if (in_play) givePlayerItem(player, cursor_item, cursor_count);
+  } else {
+    // All 41 slots: hotbar, inventory, armor (36-39) and off hand (40)
+    for (uint8_t i = 0; i < 41; i ++) {
+      player->inventory_items[i] = 0;
+      player->inventory_count[i] = 0;
+      if (in_play) sc_setContainerSlot(client_fd, 0, serverSlotToClientSlot(0, i), 0, 0);
+    }
+  }
+  for (int i = 0; i < 9; i ++) {
+    player->craft_items[i] = 0;
+    player->craft_count[i] = 0;
+  }
+  player->flags &= ~0x80;
+  if (in_play) sc_setCursorItem(client_fd, 0, 0);
+}
+
 void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t damage) {
+
+  // The attacking player, if a player attacked
+  PlayerData *attacker = NULL;
+  // Whether this is a critical hit
+  uint8_t critical = false;
 
   if (attacker_id > 0) { // Attacker is a player
 
     PlayerData *player;
     if (getPlayerData(attacker_id, &player)) return;
+    attacker = player;
 
     // Check if attack cooldown flag is set
     if (player->flags & 0x01) return;
@@ -1570,6 +2065,12 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
     else if (held_item == I_iron_sword) damage *= 6;
     else if (held_item == I_diamond_sword) damage *= 7;
     else if (held_item == I_netherite_sword) damage *= 8;
+
+    // Hits while falling are critical: 1.5x damage, rounded up
+    if (isCriticalHit(player)) {
+      critical = true;
+      damage = (damage * 3 + 1) / 2;
+    }
 
     // Enable attack cooldown
     player->flags |= 0x01;
@@ -1587,6 +2088,18 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
 
     // Don't continue if the player is already dead
     if (player->health == 0) return;
+
+    // A raised shield stops hits from mobs and players in front entirely
+    if (attacker_id != -1 && shieldBlocks(player, attacker_id, attacker)) {
+      playShieldBlock(player);
+      return;
+    }
+
+    // Mob damage depends on the difficulty (none on peaceful)
+    if (attacker_id < -1) {
+      damage = scaleMobDamage(player, damage);
+      if (damage == 0) return;
+    }
 
     // Calculate damage reduction from player's armor
     uint8_t defense = getPlayerDefensePoints(player);
@@ -1622,10 +2135,8 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
         // Killed by a mob
         strcpy((char *)recv_buffer + player_name_len, " was slain by a mob");
         recv_buffer[player_name_len + 19] = '\0';
-      } else if (attacker_id > 0) {
+      } else if (attacker != NULL) {
         // Killed by a player
-        PlayerData *attacker;
-        if (getPlayerData(attacker_id, &attacker)) return;
         strcpy((char *)recv_buffer + player_name_len, " was slain by ");
         strcpy((char *)recv_buffer + player_name_len + 14, attacker->name);
         recv_buffer[player_name_len + 14 + strlen(attacker->name)] = '\0';
@@ -1639,10 +2150,16 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
         recv_buffer[player_name_len + 5] = '\0';
       }
 
+      // Their items are kept or vanish (doesn't touch recv_buffer)
+      handlePlayerDeath(player);
+
     } else player->health -= effective_damage;
 
     // Update health on the client
     sc_setHealth(entity_id, player->health, player->hunger, player->saturation);
+
+    // Getting hit by a mob or player knocks you back
+    if (!entity_died && attacker_id != -1) knockbackPlayer(player, attacker_id, attacker);
 
   } else { // The attacked entity is a mob
 
@@ -1665,29 +2182,37 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
       mob->y = 0;
       entity_died = true;
 
-      // Handle mob drops
-      if (attacker_id > 0) {
-        PlayerData *player;
-        if (getPlayerData(attacker_id, &player)) return;
+      // Handle mob drops. Every kill by a player drops at least one of
+      // the mob's main item (vanilla zombies drop 0-2 rotten flesh).
+      if (attacker != NULL) {
         switch (mob->type) {
-          case 25: givePlayerItem(player, I_chicken, 1); break;
-          case 28: givePlayerItem(player, I_beef, 1 + (fast_rand() % 3)); break;
-          case 95: givePlayerItem(player, I_porkchop, 1 + (fast_rand() % 3)); break;
-          case 106: givePlayerItem(player, I_mutton, 1 + (fast_rand() & 1)); break;
-          case 145: givePlayerItem(player, I_rotten_flesh, (fast_rand() % 3)); break;
+          case 25: givePlayerItem(attacker, I_chicken, 1); break;
+          case 28: givePlayerItem(attacker, I_beef, 1 + (fast_rand() % 3)); break;
+          case 95: givePlayerItem(attacker, I_porkchop, 1 + (fast_rand() % 3)); break;
+          case 106: givePlayerItem(attacker, I_mutton, 1 + (fast_rand() & 1)); break;
+          case 145: givePlayerItem(attacker, I_rotten_flesh, 1 + (fast_rand() & 1)); break;
           default: break;
         }
       }
 
-    } else mob->data -= damage;
+    } else {
+      mob->data -= damage;
+      // Players knock mobs back a block
+      if (attacker != NULL) knockbackMob(mob_index, attacker);
+    }
 
   }
 
   // Broadcast damage event to all players
   for (int i = 0; i < MAX_PLAYERS; i ++) {
     int client_fd = player_data[i].client_fd;
-    if (client_fd == -1) continue;
+    if (!isInPlayState(client_fd)) continue;
     sc_damageEvent(client_fd, entity_id, damage_type);
+    if (critical) {
+      // Critical hit particles around the target, and the crit sound
+      sc_entityAnimation(client_fd, entity_id, 4);
+      sc_entitySoundEffect(client_fd, SOUND_PLAYER_ATTACK_CRIT, SOUND_CATEGORY_PLAYERS, attacker_id, 1.0f, 1.0f);
+    }
     // Below this, handle death events
     if (!entity_died) continue;
     sc_entityEvent(client_fd, entity_id, 3);
@@ -1703,15 +2228,30 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
 // Takes the time since the last tick in microseconds as the only arguemnt
 void handleServerTick (int64_t time_since_last_tick) {
 
-  // Update world time
-  world_time = (world_time + time_since_last_tick / 50000) % 24000;
+  // Update world time, one Minecraft tick per 50 ms of real time. Real time
+  // is measured here, from the start of the previous call, so the day length
+  // doesn't depend on how the caller schedules ticks. Leftover microseconds
+  // carry over, otherwise short ticks would lose time and slow down the day.
+  static int64_t last_tick_start = 0;
+  static int32_t world_time_remainder = 0;
+  int64_t tick_start = get_program_time();
+  int64_t elapsed = last_tick_start ? tick_start - last_tick_start : time_since_last_tick;
+  last_tick_start = tick_start;
+  elapsed += world_time_remainder;
+  world_time = (world_time + elapsed / 50000) % 24000;
+  world_time_remainder = elapsed % 50000;
   // Increment server tick counter
   server_ticks ++;
+  // Whether this tick runs events that happen once per second
+  uint8_t second_tick = server_ticks % (uint32_t)TICKS_PER_SECOND == 0;
 
   // Update player events
   for (int i = 0; i < MAX_PLAYERS; i ++) {
     PlayerData *player = &player_data[i];
     if (player->client_fd == -1) continue; // Skip offline players
+    // Skip players still logging in: the loading timeout below would let
+    // them "join" and get sent play packets (keep alive), which kicks them
+    if (!isInPlayState(player->client_fd)) continue;
     if (player->flags & 0x20) { // Check "client loading" flag
       // If 3 seconds (60 vanilla ticks) have passed, assume player has loaded
       player->flagval_16 ++;
@@ -1739,8 +2279,12 @@ void handleServerTick (int64_t time_since_last_tick) {
     #ifndef BROADCAST_ALL_MOVEMENT
       player->flags &= ~0x40;
     #endif
+    // Count how long a raised shield has been up (see shieldBlocks)
+    if ((combat.flags[i] & COMBAT_BLOCKING) && combat.shield_ticks[i] < 255) {
+      combat.shield_ticks[i] ++;
+    }
     // Below this, process events that happen once per second
-    if (server_ticks % (uint32_t)TICKS_PER_SECOND != 0) continue;
+    if (!second_tick) continue;
     // Send Keep Alive and Update Time packets
     sc_keepAlive(player->client_fd);
     sc_updateTime(player->client_fd, world_time);
@@ -1795,8 +2339,9 @@ void handleServerTick (int64_t time_since_last_tick) {
         continue;
       }
       mob_data[i].type = 0;
+      mob_render.flags[i] = 0;
       for (int j = 0; j < MAX_PLAYERS; j ++) {
-        if (player_data[j].client_fd == -1) continue;
+        if (!isInPlayState(player_data[j].client_fd)) continue;
         // Spawn death smoke particles
         sc_entityEvent(player_data[j].client_fd, entity_id, 60);
         // Remove the entity from the client
@@ -1805,42 +2350,47 @@ void handleServerTick (int64_t time_since_last_tick) {
       continue;
     }
 
-    uint8_t passive = (
-      mob_data[i].type == 25 || // Chicken
-      mob_data[i].type == 28 || // Cow
-      mob_data[i].type == 95 || // Pig
-      mob_data[i].type == 106 // Sheep
-    );
+    uint8_t passive = isPassiveMob(mob_data[i].type);
     // Mob "panic" timer, set to 3 after being hit
     // Currently has no effect on hostile mobs
     uint8_t panic = (mob_data[i].data >> 6) & 3;
 
-    // Burn hostile mobs if above ground during sunlight
-    if (!passive && (world_time < 13000 || world_time > 23460) && mob_data[i].y > 48) {
+    // Hostile mobs vanish on peaceful (in a puff of smoke, next tick)
+    if (!passive && difficulty == 0) {
+      mob_data[i].data &= ~31;
+      mob_data[i].y = (uint8_t)TICKS_PER_SECOND;
+      continue;
+    }
+
+    // Burn hostile mobs if above ground during sunlight, once per second
+    if (!passive && second_tick && (world_time < 13000 || world_time > 23460) && mob_data[i].y > 48) {
       hurtEntity(entity_id, -1, D_on_fire, 2);
+      // Don't move a mob that burned to death, its Y is now the death timer
+      if ((mob_data[i].data & 31) == 0) continue;
     }
 
     uint32_t r = fast_rand();
+    // Whether a hostile mob takes a step this tick
+    uint8_t hostile_step = false;
 
     if (passive) {
       if (panic) {
-        // If panicking, move randomly at up to 4 times per second
-        if (TICKS_PER_SECOND >= 4) {
-          uint32_t ticks_per_panic = (uint32_t)(TICKS_PER_SECOND / 4);
-          if (server_ticks % ticks_per_panic != 0) continue;
-        }
         // Reset panic state after timer runs out
         // Each panic timer tick takes one second
-        if (server_ticks % (uint32_t)TICKS_PER_SECOND == 0) {
+        if (second_tick) {
           mob_data[i].data -= (1 << 6);
         }
+        // If panicking, move randomly every PANIC_STEP_TICKS ticks
+        if (server_ticks % PANIC_STEP_TICKS != 0) continue;
       } else {
         // When not panicking, move idly once per 4 seconds on average
         if (r % (4 * (unsigned int)TICKS_PER_SECOND) != 0) continue;
       }
     } else {
-      // Update hostile mobs once per second
-      if (server_ticks % (uint32_t)TICKS_PER_SECOND != 0) continue;
+      // Hostile mobs step toward players every WALK_STEP_TICKS ticks,
+      // and attack players next to them once per second
+      hostile_step = server_ticks % WALK_STEP_TICKS == 0;
+      if (!hostile_step && !second_tick) continue;
     }
 
     // Find the player closest to this mob
@@ -1861,6 +2411,7 @@ void handleServerTick (int64_t time_since_last_tick) {
     // Despawn mobs past a certain distance from nearest player
     if (closest_dist > MOB_DESPAWN_DISTANCE) {
       mob_data[i].type = 0;
+      mob_render.flags[i] = 0;
       continue;
     }
 
@@ -1884,11 +2435,33 @@ void handleServerTick (int64_t time_since_last_tick) {
 
     } else { // Hostile mob movement handling
 
-      // If we're already next to the player, hurt them and skip movement
-      if (closest_dist < 3 && abs(old_y - closest_player->y) < 2) {
-        hurtEntity(closest_player->client_fd, entity_id, D_generic, 6);
+      // If we're touching the player (in a neighboring block, diagonals
+      // included, at most one block up or down), attack them once per
+      // second and don't move. Players still logging in or loading can't
+      // be sent damage; dead players and non-survival modes aren't attacked.
+      if (
+        abs(closest_player->x - old_x) <= 1 &&
+        abs(closest_player->z - old_z) <= 1 &&
+        abs(closest_player->y - old_y) <= 1
+      ) {
+        if (
+          second_tick && difficulty != 0 &&
+          (GAMEMODE == 0 || GAMEMODE == 2) &&
+          isInPlayState(closest_player->client_fd) &&
+          !(closest_player->flags & 0x20) &&
+          closest_player->health != 0
+        ) {
+          // Swing the arm, for everyone to see
+          for (int j = 0; j < MAX_PLAYERS; j ++) {
+            if (!isInPlayState(player_data[j].client_fd)) continue;
+            sc_entityAnimation(player_data[j].client_fd, entity_id, 0);
+          }
+          hurtEntity(closest_player->client_fd, entity_id, D_mob_attack, ZOMBIE_ATTACK_DAMAGE);
+        }
         continue;
       }
+      // Otherwise, only move on step ticks
+      if (!hostile_step) continue;
 
       // Move towards the closest player on 8 axis
       // The condition nesting ensures a correct yaw at 45 degree turns
@@ -1981,7 +2554,11 @@ void handleServerTick (int64_t time_since_last_tick) {
     if ( // Hurt mobs that stumble into lava
       (block >= B_lava && block < B_lava + 4) ||
       (block_above >= B_lava && block_above < B_lava + 4)
-    ) hurtEntity(entity_id, -1, D_lava, 8);
+    ) {
+      hurtEntity(entity_id, -1, D_lava, 8);
+      // If that killed it, keep its Y coordinate as the death timer
+      if ((mob_data[i].data & 31) == 0) continue;
+    }
 
     // Store new mob position
     mob_data[i].x = new_x;
@@ -1991,18 +2568,17 @@ void handleServerTick (int64_t time_since_last_tick) {
     // Vary the yaw angle to look just a little less robotic
     yaw += ((r >> 7) & 31) - 16;
 
-    // Broadcast relevant entity movement packets
-    for (int j = 0; j < MAX_PLAYERS; j ++) {
-      if (player_data[j].client_fd == -1) continue;
-      sc_teleportEntity (
-        player_data[j].client_fd, entity_id,
-        (double)new_x + 0.5, new_y, (double)new_z + 0.5,
-        yaw * 360 / 256, 0
-      );
-      sc_setHeadRotation(player_data[j].client_fd, entity_id, yaw);
+    // Face the direction of motion. Players are sent the new position
+    // gradually, by broadcastMobMovement below.
+    if (mob_render.yaw[i] != yaw) {
+      mob_render.yaw[i] = yaw;
+      mob_render.flags[i] |= 0x02;
     }
 
   }
+
+  // Glide mobs toward their new positions on players' screens
+  broadcastMobMovement();
 
 }
 

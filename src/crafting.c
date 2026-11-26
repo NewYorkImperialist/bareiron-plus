@@ -273,6 +273,23 @@ void getCraftingOutput (PlayerData *player, uint8_t *count, uint16_t *item) {
       break;
 
     case 7:
+      // Shield: planks in a Y shape with an iron ingot in the top middle
+      //   P I P
+      //   P P P
+      //     P
+      if (
+        player->craft_items[1] == I_iron_ingot &&
+        player->craft_items[0] == I_oak_planks &&
+        player->craft_items[2] == I_oak_planks &&
+        player->craft_items[3] == I_oak_planks &&
+        player->craft_items[4] == I_oak_planks &&
+        player->craft_items[5] == I_oak_planks &&
+        player->craft_items[7] == I_oak_planks
+      ) {
+        *item = I_shield;
+        *count = 1;
+        return;
+      }
       // Legging recipes
       if (identical && player->craft_items[4] == 0 && player->craft_items[7] == 0) {
         switch (first_item) {

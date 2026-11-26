@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <errno.h>
 
 #ifdef ESP_PLATFORM
@@ -37,6 +38,70 @@
   }
 #endif
 
+/*
+ * Receive stash. While send_raw waits for room to send, it keeps reading
+ * that same client's incoming bytes into this buffer. Without it there is
+ * a deadlock: lwIP drops whole incoming data segments, including the ACKs
+ * they carry, once a socket's inbox is full. A player who keeps sending
+ * movement while we wait to send them chunks fills that inbox, our sends
+ * are never acknowledged, and the connection times out after 15 s. This
+ * showed up as soon as a single packet was lost on the relay tunnel.
+ * recv_all and peek_recv read stashed bytes first, so nothing is lost.
+ * It holds one client's bytes at a time (sends block one client at a time).
+ */
+#define STASH_SIZE 4096
+static uint8_t *stash = NULL; // allocated on first use, not at boot
+static int stash_fd = -1;
+static int stash_start = 0, stash_end = 0; // unread bytes are [start, end)
+
+static void stashFill (int client_fd) {
+  // Still holding unread bytes of another client: leave them alone
+  if (stash_fd != client_fd && stash_end > stash_start) return;
+  if (stash == NULL) {
+    stash = malloc(STASH_SIZE);
+    if (stash == NULL) return;
+  }
+  if (stash_fd != client_fd || stash_start == stash_end) {
+    stash_fd = client_fd;
+    stash_start = stash_end = 0;
+  } else if (stash_start > 0) {
+    memmove(stash, stash + stash_start, stash_end - stash_start);
+    stash_end -= stash_start;
+    stash_start = 0;
+  }
+  while (stash_end < STASH_SIZE) {
+    ssize_t r = recv(client_fd, (char *)stash + stash_end, STASH_SIZE - stash_end, 0);
+    if (r <= 0) break; // nothing more right now (EOF/errors show up on the next real read)
+    stash_end += r;
+  }
+}
+
+// Moves up to n stashed bytes of this client into buf
+static size_t stashTake (int client_fd, void *buf, size_t n) {
+  if (stash_fd != client_fd || stash_end <= stash_start) return 0;
+  size_t have = stash_end - stash_start;
+  if (have > n) have = n;
+  memcpy(buf, stash + stash_start, have);
+  stash_start += have;
+  return have;
+}
+
+// Like recv(client_fd, buf, n, MSG_PEEK), but includes stashed bytes.
+// If the connection is closed before n bytes are available, returns 0.
+ssize_t peek_recv (int client_fd, void *buf, size_t n) {
+  size_t have = 0;
+  if (stash_fd == client_fd && stash_end > stash_start) {
+    have = stash_end - stash_start;
+    if (have > n) have = n;
+    memcpy(buf, stash + stash_start, have);
+    if (have == n) return have;
+  }
+  ssize_t r = recv(client_fd, (char *)buf + have, n - have, MSG_PEEK);
+  if (r == 0) return 0; // closed: a partial packet can never complete
+  if (r < 0) return have > 0 ? (ssize_t)have : r; // errno stays set for the caller
+  return have + r;
+}
+
 // Keep track of the total amount of bytes received with recv_all
 // Helps notice misread packets and clean up after errors
 uint64_t total_bytes_received = 0;
@@ -50,8 +115,11 @@ ssize_t recv_all (int client_fd, void *buf, size_t n, uint8_t require_first) {
   // Used to handle timeout when client is stalling
   int64_t last_update_time = get_program_time();
 
+  // Bytes stashed while we were sending to this client come first
+  total += stashTake(client_fd, p, n);
+
   // If requested, exit early when first byte not immediately available
-  if (require_first) {
+  if (require_first && total == 0) {
     ssize_t r = recv(client_fd, p, 1, MSG_PEEK);
     if (r <= 0) {
       if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -128,6 +196,8 @@ static ssize_t send_raw (int client_fd, const void *buf, ssize_t len) {
         disconnectClient(&client_fd, -2);
         return -1;
       }
+      // Keep reading this client's input while we wait (see stashFill)
+      stashFill(client_fd);
       task_yield();
       continue;
     }
@@ -162,6 +232,10 @@ void flush_send () {
 }
 
 void discard_send (int client_fd) {
+  if (stash_fd == client_fd) {
+    stash_fd = -1;
+    stash_start = stash_end = 0;
+  }
   if (send_buf_fd == client_fd) { send_buf_len = 0; send_buf_fd = -1; }
 }
 
@@ -260,6 +334,32 @@ void sendCompressedPacket (int client_fd, const uint8_t *data, int data_len, int
   sendVarIntBuffered(client_fd, n + data_len);
   sendVarIntBuffered(client_fd, uncompressed_len);
   send_buffered(client_fd, data, data_len);
+}
+
+/*
+ * Connections that arrived through the relay tunnel (see tunnel.c). They
+ * come from Velocity, which has verified the player's account (online
+ * mode), so isTrustedProxy treats them like the proxy itself.
+ */
+static int trusted_fds[MAX_PLAYERS] = { [0 ... MAX_PLAYERS - 1] = -1 };
+
+void setTrusted (int fd, int on) {
+  if (fd == -1) return;
+  int free_slot = -1;
+  for (int i = 0; i < MAX_PLAYERS; i ++) {
+    if (trusted_fds[i] == fd) {
+      if (!on) trusted_fds[i] = -1;
+      return;
+    }
+    if (trusted_fds[i] == -1 && free_slot == -1) free_slot = i;
+  }
+  if (on && free_slot != -1) trusted_fds[free_slot] = fd;
+}
+
+int isTrusted (int fd) {
+  if (fd == -1) return 0;
+  for (int i = 0; i < MAX_PLAYERS; i ++) if (trusted_fds[i] == fd) return 1;
+  return 0;
 }
 
 void discard_all (int client_fd, size_t remaining, uint8_t require_first) {

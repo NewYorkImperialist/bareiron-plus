@@ -27,9 +27,13 @@ typedef struct {
 
 #define JOURNAL_COMPACT_ENTRIES 8192
 
+// Minimum time between commits of the journal to flash, in microseconds
+#define JOURNAL_SYNC_INTERVAL 1000000
+
 static FILE *journal = NULL;
 static int journal_entries = 0;
 static int journal_dirty = 0;
+static int64_t last_journal_sync_time = 0;
 
 // Rewrites the block changes section of world.bin and empties the journal
 static int compactJournal () {
@@ -190,7 +194,7 @@ void writeBlockChangesToDisk (int from, int to) {
     }
     journal_entries ++;
   }
-  // Flushed to flash by writeDataToDiskOnInterval, at most once per tick
+  // Flushed to flash by writeDataToDiskOnInterval, at most once per second
   journal_dirty = 1;
 }
 
@@ -223,11 +227,15 @@ void writePlayerDataToDisk () {
 // Writes data queued for interval writes, but only if enough time has passed
 void writeDataToDiskOnInterval () {
 
-  // Push journaled block changes to flash (cheap: it's an append)
-  if (journal_dirty && journal) {
+  // Push journaled block changes to flash (cheap: it's an append). This is
+  // called every server tick, so limit it to once per second: more ticks
+  // per second shouldn't mean more flash writes.
+  int64_t now = get_program_time();
+  if (journal_dirty && journal && now - last_journal_sync_time >= JOURNAL_SYNC_INTERVAL) {
     fflush(journal);
     fsync(fileno(journal)); // commit to flash, not just the file cache
     journal_dirty = 0;
+    last_journal_sync_time = now;
   }
   // Fold a large journal back into world.bin
   if (journal_entries >= JOURNAL_COMPACT_ENTRIES) compactJournal();

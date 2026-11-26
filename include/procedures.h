@@ -7,11 +7,16 @@
 
 extern int client_states[MAX_PLAYERS * 2];
 
+// Game rules owners can change at runtime (DIFFICULTY, KEEP_INVENTORY)
+extern uint8_t difficulty;
+extern uint8_t keep_inventory;
+
 void setClientState (int client_fd, int new_state);
 int getClientState (int client_fd);
 int getClientIndex (int client_fd);
 
 void resetPlayerData (PlayerData *player);
+void respawnPlayer (PlayerData *player);
 int reservePlayerData (int client_fd, uint8_t *uuid, char* name);
 int getPlayerData (int client_fd, PlayerData **output);
 PlayerData *getPlayerByName (int start_offset, int end_offset, uint8_t *buffer);
@@ -23,6 +28,7 @@ void spawnPlayer (PlayerData *player);
 void recenterChunks (PlayerData *player, short new_x, short new_z);
 int sendNextChunk (PlayerData *player);
 void stopChunkQueue (int client_fd);
+void registerClientSlots (int *slots);
 
 void broadcastPlayerMetadata (PlayerData *player);
 void broadcastMobMetadata (int client_fd, int entity_id);
@@ -51,6 +57,9 @@ void checkFluidUpdate (short x, uint8_t y, short z, uint8_t block);
 void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health);
 void interactEntity (int entity_id, int interactor_id);
 void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t damage);
+void updatePlayerMotion (int client_fd, uint8_t has_y, double y, uint8_t on_ground);
+uint8_t startBlocking (PlayerData *player, uint8_t hand);
+void stopBlocking (PlayerData *player, int hand);
 void handleServerTick (int64_t time_since_last_tick);
 
 void broadcastChestUpdate (int origin_fd, uint8_t *storage_ptr, uint16_t item, uint8_t count, uint8_t slot);
