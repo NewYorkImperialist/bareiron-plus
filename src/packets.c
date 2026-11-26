@@ -25,6 +25,7 @@
 #include "procedures.h"
 #include "packets.h"
 #include "dimension.h"
+#include "portal.h"
 
 // S->C Status Response (server list ping)
 int sc_statusResponse (int client_fd) {
@@ -795,10 +796,12 @@ int cs_useItem (int client_fd) {
   int sequence = readVarInt(client_fd);
   float yaw = readFloat(client_fd);
   float pitch = readFloat(client_fd);
-  sc_acknowledgeBlockChange(client_fd, sequence);
 
   PlayerData *player;
-  if (getPlayerData(client_fd, &player)) return 1;
+  if (getPlayerData(client_fd, &player)) {
+    sc_acknowledgeBlockChange(client_fd, sequence);
+    return 1;
+  }
 
   // The packet carries the player's rotation, which shields need. The
   // client's yaw isn't wrapped, so bring it into -180..180 first.
@@ -809,9 +812,15 @@ int cs_useItem (int client_fd) {
   player->pitch = pitch / 90.0f * 127.0f;
 
   // Raising a shield, in either hand
-  if (startBlocking(player, hand)) return 0;
+  if (startBlocking(player, hand)) {}
+  // Buckets aim with the exact rotation from the packet (portal.c)
+  else if (hand == 0 && useBucket(player, yaw, pitch, sequence)) {}
   // Everything else is only used from the main hand
-  if (hand == 0) handlePlayerUseItem(player, 0, 0, 0, 255);
+  else if (hand == 0) handlePlayerUseItem(player, 0, 0, 0, 255);
+
+  // Acknowledge after any block changes: the client then takes them over
+  // its own prediction, instead of undoing that first
+  sc_acknowledgeBlockChange(client_fd, sequence);
 
   return 0;
 }
@@ -823,27 +832,34 @@ int cs_useItemOn (int client_fd) {
 
   int64_t pos = readInt64(client_fd);
   int x = pos >> 38;
-  int y = pos << 52 >> 52;
-  int z = pos << 26 >> 38;
+  int y = (int64_t)((uint64_t)pos << 52) >> 52;
+  int z = (int64_t)((uint64_t)pos << 26) >> 38;
 
   uint8_t face = readByte(client_fd);
 
-  // ignore cursor position
-  readUint32(client_fd);
-  readUint32(client_fd);
-  readUint32(client_fd);
+  // Where on that face the crosshair is (0 to 1), for aiming buckets
+  float cursor_x = readFloat(client_fd);
+  float cursor_y = readFloat(client_fd);
+  float cursor_z = readFloat(client_fd);
 
   // ignore "inside block" and "world border hit"
   readByte(client_fd);
   readByte(client_fd);
 
   int sequence = readVarInt(client_fd);
-  sc_acknowledgeBlockChange(client_fd, sequence);
 
   PlayerData *player;
-  if (getPlayerData(client_fd, &player)) return 1;
+  if (getPlayerData(client_fd, &player)) {
+    sc_acknowledgeBlockChange(client_fd, sequence);
+    return 1;
+  }
 
+  // A bucket's Use Item follows this one (portal.c)
+  noteUseItemOn(player, x, y, z, face, cursor_x, cursor_y, cursor_z, sequence);
   handlePlayerUseItem(player, x, y, z, face);
+
+  // Acknowledge after the block changes (see cs_useItem)
+  sc_acknowledgeBlockChange(client_fd, sequence);
 
   return 0;
 }
@@ -1837,4 +1853,94 @@ int sc_registries (int client_fd) {
 
   return 0;
 
+}
+
+// S->C Spawn Entity with a velocity (in 1/8000 of a block per vanilla tick,
+// like Set Entity Velocity) and the type-specific data field, which for
+// projectiles is the shooter's entity ID
+int sc_spawnEntityMoving (
+  int client_fd, int id, uint8_t *uuid, int type,
+  double x, double y, double z, uint8_t yaw, uint8_t pitch,
+  int data, int16_t vx, int16_t vy, int16_t vz
+) {
+
+  writeVarInt(client_fd, 50 + sizeVarInt(id) + sizeVarInt(type) + sizeVarInt(data));
+  writeByte(client_fd, 0x01);
+
+  writeVarInt(client_fd, id); // Entity ID
+  send_all(client_fd, uuid, 16); // Entity UUID
+  writeVarInt(client_fd, type); // Entity type
+
+  // Position
+  writeDouble(client_fd, x);
+  writeDouble(client_fd, y);
+  writeDouble(client_fd, z);
+
+  // Angles: pitch, yaw, head yaw
+  writeByte(client_fd, pitch);
+  writeByte(client_fd, yaw);
+  writeByte(client_fd, yaw);
+
+  writeVarInt(client_fd, data);
+
+  // Velocity
+  writeUint16(client_fd, vx);
+  writeUint16(client_fd, vy);
+  writeUint16(client_fd, vz);
+
+  return 0;
+}
+
+// S->C Set Equipment, for one slot: 0 main hand, 1 off hand, 2-5 armor
+// from feet to head. Item 0 empties the slot.
+int sc_setEquipment (int client_fd, int id, uint8_t slot, uint16_t item) {
+
+  writeVarInt(client_fd, 2 + sizeVarInt(id) + (item ? 3 + sizeVarInt(item) : 1));
+  writeByte(client_fd, 0x5F);
+
+  writeVarInt(client_fd, id);
+  // Equipment slot, without bit 0x80 (that would mean another one follows)
+  writeByte(client_fd, slot);
+  // Slot data: count, item ID, no components added or removed
+  if (item) {
+    writeVarInt(client_fd, 1);
+    writeVarInt(client_fd, item);
+    writeVarInt(client_fd, 0);
+    writeVarInt(client_fd, 0);
+  } else writeVarInt(client_fd, 0);
+
+  return 0;
+}
+
+// S->C Set Entity Metadata for 1-byte values: `count` entries of (index,
+// serializer, value), serializer 0 for a Byte or 8 for a Boolean
+int sc_setEntityDataBytes (int client_fd, int id, const uint8_t *entries, int count) {
+
+  writeVarInt(client_fd, 2 + sizeVarInt(id) + 3 * count);
+  writeByte(client_fd, 0x5C);
+
+  writeVarInt(client_fd, id);
+  for (int i = 0; i < count; i ++) {
+    writeByte(client_fd, entries[3 * i]); // Index
+    writeByte(client_fd, entries[3 * i + 1]); // Serializer (a VarInt, < 128)
+    writeByte(client_fd, entries[3 * i + 2]); // Value
+  }
+  writeByte(client_fd, 0xFF); // End
+
+  return 0;
+}
+
+// S->C World Event (level_event): a sound and/or particles the client plays
+// by itself, e.g. 1032 portal travel, 1501 lava fizzing
+int sc_levelEvent (int client_fd, int event, int x, int y, int z, int data) {
+
+  writeVarInt(client_fd, 18);
+  writeByte(client_fd, 0x28);
+
+  writeUint32(client_fd, event);
+  writeUint64(client_fd, (((uint64_t)x & 0x3FFFFFF) << 38) | (((uint64_t)z & 0x3FFFFFF) << 12) | ((uint64_t)y & 0xFFF));
+  writeUint32(client_fd, data);
+  writeByte(client_fd, false); // Not heard everywhere
+
+  return 0;
 }

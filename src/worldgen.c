@@ -303,11 +303,23 @@ uint8_t getTerrainAtFromCache (int x, int y, int z, int rx, int rz, ChunkAnchor 
       return B_cobblestone;
     }
 
+    // Gravel blobs, about three per chunk at all depths (gravel gives flint,
+    // for flint and steel). A minichunk may have one, picked by its hash.
+    uint32_t gravel = anchor.hash * 0x9E3779B1u;
+    int gy = y - (4 + (int)((gravel >> 8) & 63));
+    if (gy * gy <= 5 && (gravel >> 30)) {
+      int gx = rx - (2 + (int)((gravel >> 4) & 3));
+      int gz = rz - (2 + (int)((gravel >> 6) & 3));
+      if (gx * gx + gy * gy + gz * gz <= 2 + (int)((gravel >> 14) & 3)) return B_gravel;
+    }
+
     // For everything else, fall back to stone
     return B_stone;
   }
   // Handle the space between stone and grass
   if (y <= height) {
+    // Gravel on the floor of half of the lakes and rivers
+    if (y == height && height < 63 && ((anchor.hash * 0x9E3779B1u) >> 29 & 1)) return B_gravel;
     if (anchor.biome == W_desert) return B_sandstone;
     if (anchor.biome == W_mangrove_swamp) return B_mud;
     if (anchor.biome == W_beach && height > 64) return B_sandstone;

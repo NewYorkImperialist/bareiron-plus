@@ -52,6 +52,16 @@ void getCraftingOutput (PlayerData *player, uint8_t *count, uint16_t *item) {
       break;
 
     case 2:
+      // Flint and steel (shapeless): an iron ingot and a flint anywhere
+      for (i = first + 1; i < 9 && !player->craft_items[i]; i ++);
+      if (i < 9 && (
+        (first_item == I_iron_ingot && player->craft_items[i] == I_flint) ||
+        (first_item == I_flint && player->craft_items[i] == I_iron_ingot)
+      )) {
+        *item = I_flint_and_steel;
+        *count = 1;
+        return;
+      }
       switch (first_item) {
         case I_oak_planks:
           if (first_col != 2 && player->craft_items[first + 1] == I_oak_planks) {
@@ -93,6 +103,18 @@ void getCraftingOutput (PlayerData *player, uint8_t *count, uint16_t *item) {
       break;
 
     case 3:
+      // Bucket: iron ingots in a V
+      //   I . I
+      //   . I .
+      if (
+        first_item == I_iron_ingot && first_col == 0 && first_row < 2 &&
+        player->craft_items[first + 2] == I_iron_ingot &&
+        player->craft_items[first + 4] == I_iron_ingot
+      ) {
+        *item = I_bucket;
+        *count = 1;
+        return;
+      }
       switch (first_item) {
         case I_oak_planks:
         case I_cobblestone:

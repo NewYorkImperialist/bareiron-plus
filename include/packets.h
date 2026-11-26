@@ -65,5 +65,9 @@ int sc_changeDifficulty (int client_fd, uint8_t level);
 int sc_setEntityVelocity (int client_fd, int id, int16_t vx, int16_t vy, int16_t vz);
 int sc_entitySoundEffect (int client_fd, int sound_id, uint8_t category, int entity_id, float volume, float pitch);
 int sc_registries (int client_fd);
+int sc_levelEvent (int client_fd, int event, int x, int y, int z, int data);
+int sc_spawnEntityMoving (int client_fd, int id, uint8_t *uuid, int type, double x, double y, double z, uint8_t yaw, uint8_t pitch, int data, int16_t vx, int16_t vy, int16_t vz);
+int sc_setEquipment (int client_fd, int id, uint8_t slot, uint16_t item);
+int sc_setEntityDataBytes (int client_fd, int id, const uint8_t *entries, int count);
 
 #endif

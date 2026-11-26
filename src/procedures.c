@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <errno.h>
 #ifdef _WIN32
 #include <winsock2.h>
@@ -15,7 +16,9 @@
 #include "structures.h"
 #include "serialize.h"
 #include "procedures.h"
+#include "portal.h"
 #include "dimension.h"
+#include "mobs.h"
 
 int client_states[MAX_PLAYERS * 2];
 
@@ -603,6 +606,10 @@ void broadcastMobMetadata (int client_fd, int entity_id) {
   if (mob_index < 0 || mob_index >= MAX_MOBS) return;
   MobData *mob = &mob_data[mob_index];
 
+  // A joining player also needs skeletons' bows, angry endermen and
+  // charging blazes (src/mobs.c)
+  if (client_fd != -1) sendMobExtras(client_fd, mob_index);
+
   EntityData *metadata;
   size_t length;
 
@@ -940,7 +947,10 @@ uint8_t isInstantlyMined (PlayerData *player, uint8_t block) {
     block == B_short_grass ||
     block == B_torch ||
     block == B_lily_pad ||
-    block == B_oak_sapling
+    block == B_oak_sapling ||
+    // Punching fire puts it out
+    block == B_fire ||
+    block == B_soul_fire
   );
 
 }
@@ -954,8 +964,11 @@ uint8_t isColumnBlock (uint8_t block) {
     block == B_short_grass ||
     block == B_dead_bush ||
     block == B_sand ||
+    block == B_gravel ||
     block == B_torch ||
-    block == B_oak_sapling
+    block == B_oak_sapling ||
+    block == B_fire ||
+    block == B_soul_fire
   );
 }
 
@@ -969,13 +982,19 @@ uint8_t isPassableBlock (uint8_t block) {
     block == B_moss_carpet ||
     block == B_short_grass ||
     block == B_dead_bush ||
-    block == B_torch
+    block == B_torch ||
+    block == B_fire ||
+    block == B_soul_fire ||
+    block == B_nether_portal ||
+    block == B_nether_portal_z
   );
 }
 // Checks whether the given block is non-solid and spawnable
 uint8_t isPassableSpawnBlock (uint8_t block) {
     if ((block >= B_water && block < B_water + 8) ||
-        (block >= B_lava && block < B_lava + 4))
+        (block >= B_lava && block < B_lava + 4) ||
+        block == B_fire || block == B_soul_fire ||
+        block == B_nether_portal || block == B_nether_portal_z)
     {
         return 0;
     }
@@ -989,14 +1008,19 @@ uint8_t isReplaceableBlock (uint8_t block) {
     (block >= B_water && block < B_water + 8) ||
     (block >= B_lava && block < B_lava + 4) ||
     block == B_short_grass ||
-    block == B_snow
+    block == B_snow ||
+    block == B_fire ||
+    block == B_soul_fire
   );
 }
 
 uint8_t isReplaceableFluid (uint8_t block, uint8_t level, uint8_t fluid) {
-  if (block >= fluid && block - fluid < 8) {
-    return block - fluid > level;
-  }
+  uint8_t water = block >= B_water && block < B_water + 8;
+  uint8_t lava = block >= B_lava && block < B_lava + 4;
+  // The same fluid, farther from its source
+  if (fluid == B_water ? water : lava) return block - fluid > level;
+  // Water and lava don't flow into each other, they harden (fluidContact)
+  if (water || lava) return false;
   return isReplaceableBlock(block);
 }
 
@@ -1069,11 +1093,16 @@ uint8_t getItemStackSize (uint16_t item) {
     item == I_netherite_hoe ||
     // Shears
     item == I_shears ||
-    item == I_shield
+    item == I_shield ||
+    // Full buckets, flint and steel
+    item == I_water_bucket ||
+    item == I_lava_bucket ||
+    item == I_flint_and_steel
   ) return 1;
 
   if (
-    item == I_snowball
+    item == I_snowball ||
+    item == I_bucket
   ) return 16;
 
   return 64;
@@ -1217,6 +1246,9 @@ uint8_t handlePlayerEating (PlayerData *player, uint8_t just_check) {
 
 void handleFluidMovement (short x, uint8_t y, short z, uint8_t fluid, uint8_t block) {
 
+  // Lava and water harden where they meet (portal.c). Stop if this did.
+  if (fluidContact(x, y, z, fluid, block)) return;
+
   // Get fluid level (0-7)
   // The terminology here is a bit different from vanilla:
   // a higher fluid "level" means the fluid has traveled farther
@@ -1229,6 +1261,21 @@ void handleFluidMovement (short x, uint8_t y, short z, uint8_t fluid, uint8_t bl
     getBlockAt(x, y, z + 1),
     getBlockAt(x, y, z - 1)
   };
+
+  // Vanilla infinite water: flowing water between two sources, with
+  // something solid or another source below, becomes a source itself
+  if (level != 0 && fluid == B_water) {
+    uint8_t sources = 0;
+    for (int i = 0; i < 4; i ++) sources += adjacent[i] == B_water;
+    if (sources >= 2) {
+      uint8_t below = getBlockAt(x, y - 1, z);
+      if (below == B_water || !isPassableBlock(below)) {
+        makeBlockChange(x, y, z, B_water);
+        block = B_water;
+        level = 0;
+      }
+    }
+  }
 
   // Handle maintaining connections to a fluid source
   if (level != 0) {
@@ -1371,7 +1418,9 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
   // In creative, only the "start mining" action is sent
   // No additional verification is performed, the block is simply removed
   if (action == 0 && GAMEMODE == 1) {
+    uint8_t broken = getBlockAt(x, y, z);
     makeBlockChange(x, y, z, 0);
+    portalBlockBroken(x, y, z, broken);
     return;
   }
 
@@ -1382,6 +1431,8 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
 
   // Don't continue if the block change failed
   if (makeBlockChange(x, y, z, 0)) return;
+  // A portal goes out when its frame breaks (portal.c)
+  portalBlockBroken(x, y, z, block);
 
   uint16_t held_item = player->inventory_items[player->hotbar];
   uint16_t item = getMiningResult(held_item, block);
@@ -1490,6 +1541,12 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
   // If the selected slot doesn't hold any items, exit
   if (*count == 0) return;
 
+  // Flint and steel lights fires and portals (portal.c)
+  if (player->inventory_items[player->hotbar] == I_flint_and_steel) {
+    if (face != 255) useFlintAndSteel(player, x, y, z, face);
+    return;
+  }
+
   // Check special item handling
   if (*item == I_bone_meal) {
     uint8_t target_below = getBlockAt(x, y - 1, z);
@@ -1578,18 +1635,14 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
 
 }
 
-// Mobs walk one block every WALK_STEP_TICKS ticks (2.5 blocks per second).
-// Panicking passive mobs run one block every PANIC_STEP_TICKS ticks (5 blocks
-// per second at 10 ticks per second). At 1 tick per second, both are 1 tick.
-#define WALK_STEP_TICKS (TICKS_PER_SECOND * 2 / 5 >= 1 ? (uint32_t)(TICKS_PER_SECOND * 2 / 5) : 1)
-#define PANIC_STEP_TICKS (TICKS_PER_SECOND >= 4 ? (uint32_t)(TICKS_PER_SECOND / 4) : 1)
+// Mob step rates (WALK_STEP_TICKS, PANIC_STEP_TICKS...) are in mobs.h
 
 /*
  * Smooth mob movement. The server moves mobs a whole block at a time, but
  * players are sent a "rendered" position that glides toward the mob's block
  * a little every tick, so mobs walk instead of jumping from block to block.
- * The glide speed matches the step rate above, so a walking mob's rendered
- * position arrives just as it takes its next step.
+ * The glide speed matches the mob's step rate (mobGlideStep), so a walking
+ * mob's rendered position arrives just as it takes its next step.
  */
 static struct {
   float x[MAX_MOBS], y[MAX_MOBS], z[MAX_MOBS]; // Position last sent to players
@@ -1597,7 +1650,7 @@ static struct {
   uint8_t flags[MAX_MOBS]; // 0x01 - valid, 0x02 - yaw changed since last sent
 } mob_render;
 
-static uint8_t isPassiveMob (uint8_t type) {
+uint8_t isPassiveMob (uint8_t type) {
   return (
     type == 25 || // Chicken
     type == 28 || // Cow
@@ -1620,6 +1673,37 @@ static void resetMobRender (int i) {
   mob_render.z[i] = mob_data[i].z + 0.5f;
   mob_render.yaw[i] = 0;
   mob_render.flags[i] = 0x01;
+}
+
+// Where players see mob i (its feet, block centered)
+void getMobRenderPos (int i, float *x, float *y, float *z) {
+  if (!(mob_render.flags[i] & 0x01)) resetMobRender(i);
+  *x = mob_render.x[i];
+  *y = mob_render.y[i];
+  *z = mob_render.z[i];
+}
+
+// Turns mob i to face `yaw`; broadcastMobMovement sends it
+void setMobYaw (int i, uint8_t yaw) {
+  if (mob_render.yaw[i] == yaw) return;
+  mob_render.yaw[i] = yaw;
+  mob_render.flags[i] |= 0x02;
+}
+
+// Shows mob i at its block right away instead of gliding there (an
+// enderman teleporting)
+void snapMobRender (int i) {
+  uint8_t yaw = mob_render.yaw[i];
+  resetMobRender(i);
+  mob_render.yaw[i] = yaw;
+  for (int j = 0; j < MAX_PLAYERS; j ++) {
+    if (!isInPlayState(player_data[j].client_fd)) continue;
+    sc_teleportEntity(
+      player_data[j].client_fd, -2 - i,
+      mob_render.x[i], mob_render.y[i], mob_render.z[i],
+      yaw * 360.0f / 256.0f, 0
+    );
+  }
 }
 
 // Moves `from` toward `to` by at most `step`
@@ -1650,12 +1734,9 @@ static void broadcastMobMovement () {
       // More than 4 blocks off, jump straight there
       x = tx; y = ty; z = tz;
     } else {
-      // Glide by up to one step per axis: walking speed, or running
-      // speed for passive mobs that are panicking
-      uint8_t panic = (mob_data[i].data >> 6) & 3;
-      float step = (isPassiveMob(mob_data[i].type) && panic)
-        ? 1.0f / PANIC_STEP_TICKS
-        : 1.0f / WALK_STEP_TICKS;
+      // Glide by up to one step per axis, at the mob's speed: walking,
+      // running (panicking passive mobs, angry endermen) or flying
+      float step = mobGlideStep(i);
       x = approach(x, tx, step);
       y = approach(y, ty, step);
       z = approach(z, tz, step);
@@ -1700,6 +1781,8 @@ void removeAllMobs () {
     mob_data[i].type = 0;
     mob_render.flags[i] = 0;
   }
+  // Projectiles and burning players too
+  resetMobExtras();
 }
 
 void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health) {
@@ -1716,7 +1799,8 @@ void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health) {
     mob_data[i].x = x;
     mob_data[i].y = y;
     mob_data[i].z = z;
-    mob_data[i].data = health & 31;
+    // Health above 31 (endermen) is kept in mobs.c, see onMobSpawned
+    mob_data[i].data = health > 31 ? 31 : health;
     resetMobRender(i);
 
     // Forge a UUID from a random number and the mob's index
@@ -1738,9 +1822,8 @@ void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health) {
       );
     }
 
-    // Freshly spawned mobs currently don't need metadata updates.
-    // If this changes, uncomment this line.
-    // broadcastMobMetadata(-1, i);
+    // Per-mob state and equipment (skeletons get their bow), src/mobs.c
+    onMobSpawned(i, health);
 
     break;
   }
@@ -1804,6 +1887,17 @@ void interactEntity (int entity_id, int interactor_id) {
 
 // Ticks a shield has to be up before it blocks, rounded up
 #define SHIELD_DELAY_TICKS ((uint8_t)(SHIELD_DELAY_SECONDS * TICKS_PER_SECOND + 0.999f))
+
+/*
+ * Set by hurtEntityFrom for one hurtEntity call: the hit flies in direction
+ * x, z (a unit vector, or 0, 0 straight down), like an arrow. Shields and
+ * knockback then go by that instead of the attacking mob's position.
+ */
+static struct {
+  uint8_t set;
+  uint8_t blocked; // Out: a shield stopped it
+  float x, z;
+} hit_from;
 
 static int signOf (int v) {
   return (v > 0) - (v < 0);
@@ -1906,6 +2000,10 @@ static uint8_t shieldBlocks (PlayerData *player, int attacker_id, PlayerData *at
   if (attacker != NULL) {
     // Players look at what they hit, so they're seen from the opposite side
     toward = playerYaw(attacker) + 128;
+  } else if (hit_from.set) {
+    // A projectile comes from the opposite of the way it flies
+    if (hit_from.x == 0 && hit_from.z == 0) return true;
+    toward = (uint8_t)(int)floorf(atan2f(hit_from.x, -hit_from.z) * (128.0f / 3.14159265f) + 0.5f);
   } else {
     int m = -attacker_id - 2;
     if (m < 0 || m >= MAX_MOBS) return false;
@@ -1956,31 +2054,52 @@ static uint8_t scaleMobDamage (PlayerData *player, uint8_t damage) {
 static void knockbackPlayer (PlayerData *player, int attacker_id, PlayerData *attacker) {
   if (!isInPlayState(player->client_fd)) return;
   int dx, dz;
-  if (attacker != NULL) {
-    yawToStep(playerYaw(attacker), &dx, &dz);
+  float h = KNOCKBACK_HORIZONTAL * 8000.0f;
+  // Horizontal direction of the push, a unit vector
+  float fx, fz;
+  if (hit_from.set) {
+    // Projectiles push along their path
+    fx = hit_from.x;
+    fz = hit_from.z;
   } else {
-    int m = -attacker_id - 2;
-    if (m < 0 || m >= MAX_MOBS || mob_data[m].type == 0) return;
-    dx = signOf(player->x - mob_data[m].x);
-    dz = signOf(player->z - mob_data[m].z);
-    // In the same block, push them the way the mob is facing
-    if (dx == 0 && dz == 0) yawToStep(mob_render.yaw[m], &dx, &dz);
+    if (attacker != NULL) {
+      yawToStep(playerYaw(attacker), &dx, &dz);
+    } else {
+      int m = -attacker_id - 2;
+      if (m < 0 || m >= MAX_MOBS || mob_data[m].type == 0) return;
+      dx = signOf(player->x - mob_data[m].x);
+      dz = signOf(player->z - mob_data[m].z);
+      // In the same block, push them the way the mob is facing
+      if (dx == 0 && dz == 0) yawToStep(mob_render.yaw[m], &dx, &dz);
+    }
+    fx = dx;
+    fz = dz;
+    if (dx != 0 && dz != 0) h *= 0.70710678f;
   }
   int p = player - player_data;
-  float h = KNOCKBACK_HORIZONTAL * 8000.0f;
-  if (dx != 0 && dz != 0) h *= 0.70710678f;
   // In the air, vanilla keeps the vertical speed, so send back the current
   // one (1/64 block per movement packet, about one per tick, = 125/8000)
   float vy = (combat.flags[p] & COMBAT_ON_GROUND)
     ? KNOCKBACK_VERTICAL * 8000.0f
     : combat.dy[p] * 125.0f;
-  sc_setEntityVelocity(player->client_fd, player->client_fd, (int16_t)(dx * h), (int16_t)vy, (int16_t)(dz * h));
+  sc_setEntityVelocity(player->client_fd, player->client_fd, (int16_t)(fx * h), (int16_t)vy, (int16_t)(fz * h));
+}
+
+uint8_t hurtEntityFrom (int entity_id, int attacker_id, uint8_t damage_type, uint8_t damage, float dir_x, float dir_z) {
+  float len = sqrtf(dir_x * dir_x + dir_z * dir_z);
+  hit_from.set = true;
+  hit_from.blocked = false;
+  hit_from.x = len > 0 ? dir_x / len : 0;
+  hit_from.z = len > 0 ? dir_z / len : 0;
+  hurtEntity(entity_id, attacker_id, damage_type, damage);
+  hit_from.set = false;
+  return !hit_from.blocked;
 }
 
 // Whether a mob fits at this position: room for its feet and head, no lava
 static uint8_t mobFits (short x, uint8_t y, short z) {
   uint8_t feet = getBlockAt(x, y, z), head = getBlockAt(x, y + 1, z);
-  return isPassableBlock(feet) && isPassableBlock(head) && !isLava(feet) && !isLava(head);
+  return isMobPassable(feet) && isMobPassable(head) && !isLava(feet) && !isLava(head);
 }
 
 // Knocks a mob one block away from the player who hit it (the way the
@@ -2002,8 +2121,9 @@ static void knockbackMob (int i, PlayerData *attacker) {
     if (mob_data[j].x == x && mob_data[j].z == z && abs((int)mob_data[j].y - (int)y) < 2) return;
   }
   // Step down if there's nothing to stand on, like walking mobs do
+  // (blazes fly)
   uint8_t below = getBlockAt(x, y - 1, z);
-  if (isPassableBlock(below) && !isLava(below)) y --;
+  if (isMobPassable(below) && !isLava(below) && mob_data[i].type != MOB_BLAZE) y --;
   mob_data[i].x = x;
   mob_data[i].y = y;
   mob_data[i].z = z;
@@ -2102,6 +2222,7 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
     // A raised shield stops hits from mobs and players in front entirely
     if (attacker_id != -1 && shieldBlocks(player, attacker_id, attacker)) {
       playShieldBlock(player);
+      hit_from.blocked = true;
       return;
     }
 
@@ -2141,6 +2262,15 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
         // Killed by being in lava
         strcpy((char *)recv_buffer + player_name_len, " tried to swim in lava");
         recv_buffer[player_name_len + 22] = '\0';
+      } else if (damage_type == D_arrow) {
+        strcpy((char *)recv_buffer + player_name_len, " was shot by a Skeleton");
+      } else if (damage_type == D_fireball) {
+        strcpy((char *)recv_buffer + player_name_len, " was fireballed by a Blaze");
+      } else if (damage_type == D_on_fire) {
+        strcpy((char *)recv_buffer + player_name_len, " burned to death");
+      } else if (damage_type == D_in_fire) {
+        // Standing in a fire block (vanilla's wording)
+        strcpy((char *)recv_buffer + player_name_len, " went up in flames");
       } else if (attacker_id < -1) {
         // Killed by a mob
         strcpy((char *)recv_buffer + player_name_len, " was slain by a mob");
@@ -2185,6 +2315,11 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
     // Don't continue if the mob is already dead
     if (mob_health == 0) return;
 
+    // Blazes don't burn. Endermen keep the health above 31 that doesn't
+    // fit in MobData in mobs.c, and lose that first.
+    if (isMobImmune(mob_index, damage_type)) return;
+    damage = absorbMobDamage(mob_index, damage);
+
     // Set the mob's panic timer
     mob->data |= (3 << 6);
 
@@ -2204,14 +2339,25 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
           case 95: givePlayerItem(attacker, I_porkchop, 1 + (fast_rand() % 3)); break;
           case 106: givePlayerItem(attacker, I_mutton, 1 + (fast_rand() & 1)); break;
           case 145: givePlayerItem(attacker, I_rotten_flesh, 1 + (fast_rand() & 1)); break;
+          case MOB_SKELETON: {
+            // 1-2 bones, and 0-2 arrows (vanilla: 0-2 of each)
+            uint32_t r = fast_rand();
+            givePlayerItem(attacker, I_bone, 1 + (r & 1));
+            if ((r >> 1) % 3) givePlayerItem(attacker, I_arrow, (r >> 1) % 3);
+            break;
+          }
+          // Always one blaze rod and one ender pearl (vanilla: 0-1)
+          case MOB_BLAZE: givePlayerItem(attacker, I_blaze_rod, 1); break;
+          case MOB_ENDERMAN: givePlayerItem(attacker, I_ender_pearl, 1); break;
           default: break;
         }
       }
 
     } else {
       mob->data -= damage;
-      // Players knock mobs back a block
-      if (attacker != NULL) knockbackMob(mob_index, attacker);
+      // Endermen get angry and may teleport away. Players knock other mobs
+      // back a block.
+      if (!onMobHurt(mob_index, attacker) && attacker != NULL) knockbackMob(mob_index, attacker);
     }
 
   }
@@ -2272,6 +2418,8 @@ void handleServerTick (int64_t time_since_last_tick) {
         handlePlayerJoin(player);
       } else continue;
     }
+    // Nether portals and fire (portal.c); skip the rest if everyone moved
+    if (tickPlayerPortal(player)) continue;
     // Reset player attack cooldown
     if (player->flags & 0x01) {
       if (player->flagval_8 >= (uint8_t)(0.6f * TICKS_PER_SECOND)) {
@@ -2375,14 +2523,25 @@ void handleServerTick (int64_t time_since_last_tick) {
       continue;
     }
 
-    // Burn hostile mobs if above ground during sunlight, once per second
-    if (!passive && second_tick && (world_time < 13000 || world_time > 23460) && mob_data[i].y > 48) {
+    // Burn zombies and skeletons if above ground during sunlight (only the
+    // Overworld has any), once per second
+    if (
+      burnsInDaylight(mob_data[i].type) && second_tick && current_dimension == DIM_overworld &&
+      (world_time < 13000 || world_time > 23460) && mob_data[i].y > 48
+    ) {
       hurtEntity(entity_id, -1, D_on_fire, 2);
       // Don't move a mob that burned to death, its Y is now the death timer
       if ((mob_data[i].data & 31) == 0) continue;
     }
 
     uint32_t r = fast_rand();
+
+    // Skeletons, blazes and endermen act on their own (src/mobs.c)
+    if (isSpecialMob(mob_data[i].type)) {
+      tickSpecialMob(i, second_tick, r);
+      continue;
+    }
+
     // Whether a hostile mob takes a step this tick
     uint8_t hostile_step = false;
 
@@ -2432,7 +2591,7 @@ void handleServerTick (int64_t time_since_last_tick) {
     uint8_t old_y = mob_data[i].y;
 
     short new_x = old_x, new_z = old_z;
-    uint8_t new_y = old_y, yaw = 0;
+    uint8_t yaw = 0;
 
     if (passive) { // Passive mob movement handling
 
@@ -2494,101 +2653,15 @@ void handleServerTick (int64_t time_since_last_tick) {
 
     }
 
-    // Holds the block that the mob is moving into
-    uint8_t block = getBlockAt(new_x, new_y, new_z);
-    // Holds the block above the target block, i.e. the "head" block
-    uint8_t block_above = getBlockAt(new_x, new_y + 1, new_z);
-
-    // Validate movement on X axis
-    if (new_x != old_x && (
-      !isPassableBlock(getBlockAt(new_x, new_y + 1, old_z)) ||
-      (
-        !isPassableBlock(getBlockAt(new_x, new_y, old_z)) &&
-        !isPassableBlock(getBlockAt(new_x, new_y + 2, old_z))
-      )
-    )) {
-      new_x = old_x;
-      block = getBlockAt(old_x, new_y, new_z);
-      block_above = getBlockAt(old_x, new_y + 1, new_z);
-    }
-    // Validate movement on Z axis
-    if (new_z != old_z && (
-      !isPassableBlock(getBlockAt(old_x, new_y + 1, new_z)) ||
-      (
-        !isPassableBlock(getBlockAt(old_x, new_y, new_z)) &&
-        !isPassableBlock(getBlockAt(old_x, new_y + 2, new_z))
-      )
-    )) {
-      new_z = old_z;
-      block = getBlockAt(new_x, new_y, old_z);
-      block_above = getBlockAt(new_x, new_y + 1, old_z);
-    }
-    // Validate diagonal movement
-    if (new_x != old_x && new_z != old_z && (
-      !isPassableBlock(block_above) ||
-      (
-        !isPassableBlock(block) &&
-        !isPassableBlock(getBlockAt(new_x, new_y + 2, new_z))
-      )
-    )) {
-      // We know that movement along just one axis is fine thanks to the
-      // checks above, pick one based on proximity.
-      int dist_x = abs(old_x - closest_player->x);
-      int dist_z = abs(old_z - closest_player->z);
-      if (dist_x < dist_z) new_z = old_z;
-      else new_x = old_x;
-      block = getBlockAt(new_x, new_y, new_z);
-    }
-
-    // Check if we're supposed to climb/drop one block
-    // The checks above already ensure that there's enough space to climb
-    if (!isPassableBlock(block)) new_y += 1;
-    else if (isPassableBlock(getBlockAt(new_x, new_y - 1, new_z))) new_y -= 1;
-
-    // Exit early if all movement was cancelled
-    if (new_x == mob_data[i].x && new_z == old_z && new_y == old_y) continue;
-
-    // Prevent collisions with other mobs
-    uint8_t colliding = false;
-    for (int j = 0; j < MAX_MOBS; j ++) {
-      if (j == i) continue;
-      if (mob_data[j].type == 0) continue;
-      if (
-        mob_data[j].x == new_x &&
-        mob_data[j].z == new_z &&
-        abs((int)mob_data[j].y - (int)new_y) < 2
-      ) {
-        colliding = true;
-        break;
-      }
-    }
-    if (colliding) continue;
-
-    if ( // Hurt mobs that stumble into lava
-      (block >= B_lava && block < B_lava + 4) ||
-      (block_above >= B_lava && block_above < B_lava + 4)
-    ) {
-      hurtEntity(entity_id, -1, D_lava, 8);
-      // If that killed it, keep its Y coordinate as the death timer
-      if ((mob_data[i].data & 31) == 0) continue;
-    }
-
-    // Store new mob position
-    mob_data[i].x = new_x;
-    mob_data[i].y = new_y;
-    mob_data[i].z = new_z;
-
-    // Vary the yaw angle to look just a little less robotic
-    yaw += ((r >> 7) & 31) - 16;
-
-    // Face the direction of motion. Players are sent the new position
-    // gradually, by broadcastMobMovement below.
-    if (mob_render.yaw[i] != yaw) {
-      mob_render.yaw[i] = yaw;
-      mob_render.flags[i] |= 0x02;
-    }
+    // Take the step if the way is clear, climbing or dropping a block,
+    // facing the direction of motion. Players are sent the new position
+    // gradually, by broadcastMobMovement below. (src/mobs.c)
+    moveMob(i, new_x, new_z, yaw, r, closest_player);
 
   }
+
+  // Projectiles, burning players and blaze spawners (src/mobs.c)
+  tickMobExtras(second_tick);
 
   // Glide mobs toward their new positions on players' screens
   broadcastMobMovement();
