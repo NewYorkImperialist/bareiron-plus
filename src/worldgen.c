@@ -9,6 +9,8 @@
 #include "registries.h"
 #include "procedures.h"
 #include "worldgen.h"
+#include "worldgen_end.h"
+#include "dimension.h"
 
 uint32_t getChunkHash (short x, short z) {
 
@@ -371,12 +373,11 @@ uint8_t getTerrainAt (int x, int y, int z, ChunkAnchor anchor) {
 
 }
 
-uint8_t getBlockAt (int x, int y, int z) {
+// The loaded dimension's terrain at the given coordinates, without block changes
+uint8_t getTerrainBlock (int x, int y, int z) {
 
-  if (y < 0) return B_bedrock;
-
-  uint8_t block_change = getBlockChange(x, y, z);
-  if (block_change != 0xFF) return block_change;
+  if (current_dimension == DIM_the_nether) return getNetherTerrainAt(x, y, z);
+  if (current_dimension == DIM_the_end) return getEndTerrainAt(x, y, z);
 
   short anchor_x = div_floor(x, CHUNK_SIZE);
   short anchor_z = div_floor(z, CHUNK_SIZE);
@@ -388,6 +389,19 @@ uint8_t getBlockAt (int x, int y, int z) {
   };
 
   return getTerrainAt(x, y, z, anchor);
+
+}
+
+uint8_t getBlockAt (int x, int y, int z) {
+
+  if (y < 0) return B_bedrock;
+  // The Nether and the End end at Y 255 (block changes only store 8 bits)
+  if (y > 255 && current_dimension != DIM_overworld) return B_air;
+
+  uint8_t block_change = getBlockChange(x, y, z);
+  if (block_change != 0xFF) return block_change;
+
+  return getTerrainBlock(x, y, z);
 
 }
 
@@ -484,6 +498,16 @@ uint8_t buildChunkSection (int cx, int cy, int cz) {
     }
   }
 
+  applyBlockChanges(cx, cy, cz);
+
+  return chunk_anchors[0].biome;
+
+}
+
+// Writes block changes within the section at cx, cy, cz over the terrain
+// in chunk_section
+void applyBlockChanges (int cx, int cy, int cz) {
+
   // Apply block changes on top of terrain
   // This does mean that we're generating some terrain only to replace it,
   // but it's better to apply changes in one run rather than in individual
@@ -511,6 +535,39 @@ uint8_t buildChunkSection (int cx, int cy, int cz) {
     }
   }
 
-  return chunk_anchors[0].biome;
+}
 
+/*
+ * The Nether and the End. Their chunks have 16 sections (Y 0 to 255) and
+ * are built by their own generators (worldgen_nether.c, worldgen_end.c).
+ */
+
+// Builds a 16x16x16 section of the loaded Nether or End into chunk_section,
+// block changes included. Returns its biome.
+uint8_t buildDimensionSection (int cx, int cy, int cz) {
+  // The Nether's generator puts block changes on top by itself
+  if (current_dimension == DIM_the_nether) return buildNetherChunkSection(cx, cy, cz);
+  uint8_t biome = buildEndChunkSection(cx, cy, cz);
+  applyBlockChanges(cx, cy, cz);
+  return biome;
+}
+
+// Bit i is set if section i (Y 16 * i to 16 * i + 15) of the 16x16 column
+// at cx, cz (block coordinates) of the loaded Nether or End has no terrain
+// at all. Unless players built there, those are sent as plain air.
+uint16_t getDimensionAirSections (int cx, int cz) {
+  if (current_dimension == DIM_the_nether) return getNetherAirSections(cx, cz);
+  int min_y, max_y;
+  if (!getEndColumnBounds(cx, cz, &min_y, &max_y)) return 0xFFFF;
+  uint16_t air = 0;
+  for (int i = 0; i < 16; i ++) {
+    if (i * 16 > max_y || i * 16 + 15 < min_y) air |= 1u << i;
+  }
+  return air;
+}
+
+uint8_t getDimensionBiome (int x, int z) {
+  if (current_dimension == DIM_the_nether) return getNetherBiomeAt(x, z);
+  if (current_dimension == DIM_the_end) return getEndBiomeAt(x, z);
+  return getChunkBiome(div_floor(x, CHUNK_SIZE), div_floor(z, CHUNK_SIZE));
 }

@@ -58,6 +58,23 @@
 // How long a shield has to be raised before it blocks (vanilla: 0.25 s)
 #define SHIELD_DELAY_SECONDS 0.25f
 
+// Dimensions (Overworld, Nether, End), see src/dimension.c. Only one is
+// loaded at a time: when the group changes dimension, everyone online is
+// taken along, and each dimension keeps its block changes on flash.
+// If true, players who die in the Nether or the End respawn there, where
+// the group arrived. If false, such a death takes everyone back to the
+// Overworld (the one who died to world spawn).
+#define RESPAWN_IN_CURRENT_DIMENSION 1
+
+// Overworld distances are this many times longer than Nether ones (vanilla: 8)
+#define NETHER_SCALE 8
+
+// Where players arrive in the End: on a 5x5 obsidian platform whose top is
+// at END_SPAWN_Y - 1 (vanilla: 100, 49, 0)
+#define END_SPAWN_X 100
+#define END_SPAWN_Y 49
+#define END_SPAWN_Z 0
+
 // Max render distance, determines how many chunks to send
 // Minecraft usernames allowed to use owner commands (!help in chat), comma-separated
 // Only these Minecraft usernames may join, comma-separated. Comment out to allow anyone.

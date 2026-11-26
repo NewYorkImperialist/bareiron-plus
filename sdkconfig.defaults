@@ -21,3 +21,9 @@ CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
 # at 0x400000). The default of 2 MB only worked because the upload tool patches
 # the real size into the image header.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# WiFi buffer caps (default 32 each). Each queued frame holds a ~1.6 KB
+# buffer; during chunk bursts plus a dimension switch (flash file work) free
+# heap fell to ~9 KB. 16 each raised the low point by ~30 KB in testing with
+# no loss of throughput (a full TX queue now pushes back on TCP instead).
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16

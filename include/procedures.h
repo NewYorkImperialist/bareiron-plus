@@ -14,6 +14,8 @@ extern uint8_t keep_inventory;
 void setClientState (int client_fd, int new_state);
 int getClientState (int client_fd);
 int getClientIndex (int client_fd);
+// Whether this client can be sent play packets (not logging in or configuring)
+uint8_t isInPlayState (int client_fd);
 
 void resetPlayerData (PlayerData *player);
 void respawnPlayer (PlayerData *player);
@@ -38,6 +40,7 @@ uint8_t clientSlotToServerSlot (int window_id, uint8_t slot);
 
 uint8_t getBlockChange (short x, uint8_t y, short z);
 uint8_t makeBlockChange (short x, uint8_t y, short z, uint8_t block);
+uint8_t storeBlockChange (short x, uint8_t y, short z, uint8_t block);
 
 uint8_t isInstantlyMined (PlayerData *player, uint8_t block);
 uint8_t isColumnBlock (uint8_t block);
@@ -55,6 +58,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
 void checkFluidUpdate (short x, uint8_t y, short z, uint8_t block);
 
 void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health);
+void removeAllMobs ();
 void interactEntity (int entity_id, int interactor_id);
 void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t damage);
 void updatePlayerMotion (int client_fd, uint8_t has_y, double y, uint8_t on_ground);

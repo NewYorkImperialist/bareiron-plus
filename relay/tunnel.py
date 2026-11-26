@@ -31,9 +31,11 @@ public (default 0.0.0.0:25565)
     the bytes already read, then pipes both ways.
 backend (default 127.0.0.1:25566)
     Velocity's backend server address; Velocity connects once per player.
-    The relay takes the oldest idle spare (waiting up to 10 s for one), sends
+    The relay takes the newest idle spare (waiting up to 10 s for one), sends
     0x01 on it and pipes the two together. If no spare turns up in time, it
-    closes Velocity's connection.
+    closes Velocity's connection. If the spare dies before the ESP has sent a
+    byte on it, the relay quietly moves Velocity's connection to another
+    spare (see "Retry" below).
 
 Tunnel protocol v1
 ------------------
@@ -73,8 +75,26 @@ direction the relay drops 0x00 bytes until the first non-zero byte (the first
 real byte is a Minecraft packet-length VarInt, never 0) and forwards
 everything raw after it.
 
-The ESP keeps 2 spares connected and reconnects with backoff on failure. The
-relay keeps at most 8 idle spares and closes the oldest beyond that.
+Retry: spares left over from before an ESP reboot are dead, and the relay
+cannot tell until it uses one: the ESP's new TCP stack answers the 0x01 with
+a reset. So until the ESP's first non-zero byte reaches Velocity, the relay
+keeps a copy of everything Velocity has sent (up to 256 KB; past that it stops
+copying and gives up on retrying). If the spare closes, resets or fails
+before that byte, the relay puts Velocity's connection back in the queue for
+the next spare and sends that spare 0x01 plus everything Velocity has sent so
+far, so the live spare gets each byte exactly once and Velocity never
+notices. All of this stays inside the same 10 s, counted from Velocity's
+connect. After the ESP's first byte the session is live, and a dead spare
+simply closes Velocity's connection.
+
+Spare order: the relay hands out the newest idle spare first. A reboot makes
+every older spare dead at the same moment, and newest-first skips them without
+having to detect the reboot. The newest spare has also just proven itself
+with a fresh handshake; older ones are kept alive by keepalives, so being old
+earns no extra trust. When over the limit of 8 idle spares, the relay closes
+the oldest.
+
+The ESP keeps 2 spares connected and reconnects with backoff on failure.
 
 Implementation
 --------------
@@ -117,10 +137,13 @@ HELLO_LEN = len(MAGIC) + NONCE_LEN  # step 1 is 20 bytes
 KEEPALIVE = b"\x00"
 PAIR = b"\x01"
 
-# Bytes that arrive before the other end of the pipe exists (a player's first
-# bytes while we connect to Velocity, or Velocity's first bytes while it waits
-# for a spare) are held in memory up to this size; past it we stop reading.
+# A player's first bytes, which arrive while we connect to Velocity, are held
+# in memory up to this size; past it we stop reading until the pipe exists.
 PENDING_LIMIT = 256 * 1024
+# Velocity's bytes are copied until the ESP answers, so they can be replayed
+# on another spare (see Retry). Past this size the copy is dropped and there is
+# no retry; while no spare is attached we stop reading at this size instead.
+REPLAY_LIMIT = 256 * 1024
 VELOCITY_CONNECT_TIMEOUT = 5.0
 
 
@@ -304,11 +327,12 @@ class Conn(asyncio.Protocol):
             self.on_closing()
         self.relay.conns.discard(self)
         try:
+            # Tell the peer first, so the log line below knows if it retried.
+            if self.peer is not None:
+                self.peer.peer_ended(self)
+        finally:
             if not self.relay.stopping:
                 self.on_lost(exc)
-        finally:
-            if self.peer is not None:
-                self.peer.close(self.reason)
 
     def pause_writing(self):
         # Our outgoing buffer is full: stop reading from the side that fills it.
@@ -365,7 +389,11 @@ class Conn(asyncio.Protocol):
             self.abort_timer = self.loop.call_later(
                 self.relay.cfg.close_timeout, self.abort_stuck_close)
         if self.peer is not None:
-            self.peer.close(self.reason)
+            self.peer.peer_ended(self)
+
+    def peer_ended(self, peer: Conn):
+        """The Conn linked to this one is closing; by default close too."""
+        self.close(peer.reason)
 
     def abort_stuck_close(self):
         self.abort_timer = None
@@ -434,6 +462,7 @@ class PublicConn(Conn):
                     log.debug("spare %s: dropped %d keepalive byte(s) after pairing",
                               self.addr, self.zeros_dropped)
                 data = real
+                self.peer.esp_answered()  # the session is live: no more retries
             self.forward(data)
         else:  # connecting, player
             super().on_data(data)
@@ -568,6 +597,10 @@ class PublicConn(Conn):
                      fmt_bytes(velocity.rx_bytes if velocity else 0),
                      fmt_bytes(self.rx_bytes - self.rx_at_pair - self.zeros_dropped),
                      self.reason)
+        elif state == "failed":  # died before the ESP answered; Velocity was moved on
+            log.debug("spare %s gone: %s%s", self.addr, self.reason,
+                      f" (it sent {self.zeros_dropped} keepalive byte(s) after 0x01)"
+                      if self.zeros_dropped else "")
         elif state == "proof" and self.remote_closed:
             # It hung up after reading our HMAC: usually an ESP with another secret.
             relay.limiter.log(logging.WARNING, "handshake aborted",
@@ -585,30 +618,91 @@ class VelocityConn(Conn):
 
 class BackendConn(Conn):
     """A connection from Velocity to the backend listener: one player who
-    needs a spare to reach the ESP."""
+    needs a spare to reach the ESP.
+
+    Until the ESP's first byte arrives, everything Velocity sends is also kept
+    in `replay`. If the spare dies before that, this connection goes back to
+    waiting, and the next spare gets 0x01 plus the whole replay. Waiting and
+    retries share one deadline: --spare-wait after Velocity connected."""
     who = "Velocity"
 
     def __init__(self, relay: Relay):
         super().__init__(relay)
         self.timer = None
+        self.deadline = time.monotonic() + relay.cfg.spare_wait
+        self.replay = bytearray()  # None once the ESP answered or the copy outgrew REPLAY_LIMIT
+        self.answered = False      # the ESP's first byte went to Velocity: no more retries
+        self.attempts = 0          # spares paired with so far
+        self.dead_spares = 0       # of those, how many died before the ESP answered
 
     def connection_made(self, transport):
         super().connection_made(transport)
-        relay = self.relay
-        spare = relay.claim_spare()
-        if spare is not None:
-            relay.pair(self, spare)
+        self.relay.find_spare(self)
+
+    def on_data(self, data):
+        if self.replay is not None:
+            self.replay += data
+            if self.peer is None:  # waiting for a spare: pair() sends it all
+                if len(self.replay) >= REPLAY_LIMIT and not self.held:
+                    self.held = True
+                    self.transport.pause_reading()
+                return
+            if len(self.replay) > REPLAY_LIMIT:
+                self.replay = None
+                log.debug("Velocity %s sent more than %d KB before the ESP answered; "
+                          "it can no longer move to another spare",
+                          self.addr, REPLAY_LIMIT // 1024)
+        self.forward(data)
+
+    def esp_answered(self):
+        self.answered = True
+        self.replay = None
+
+    def peer_ended(self, spare: Conn):
+        if self.closing or spare is not self.peer:
             return
-        relay.waiters.append(self)
-        self.timer = self.loop.call_later(relay.cfg.spare_wait, self.wait_expired)
-        log.debug("Velocity backend connection %s is waiting for a spare", self.addr)
+        relay = self.relay
+        if self.answered or relay.stopping:
+            self.close(spare.reason)
+            return
+        self.dead_spares += 1
+        left = self.deadline - time.monotonic()
+        if self.replay is None:
+            log.info("spare %s closed before the ESP answered (%s); cannot move Velocity "
+                     "%s to another spare: it sent more than %d KB", spare.addr, spare.reason,
+                     self.addr, REPLAY_LIMIT // 1024)
+            self.close(spare.reason)
+            return
+        if left <= 0:
+            relay.limiter.log(logging.WARNING, "no spare",
+                              "spare %s closed before the ESP answered (%s) and the %g s wait "
+                              "is used up; closing Velocity's backend connection %s",
+                              spare.addr, spare.reason, relay.cfg.spare_wait, self.addr)
+            self.close(spare.reason)
+            return
+        # Nothing reached Velocity from this spare, so start over on another.
+        spare.peer = None
+        spare.state = "failed"
+        self.peer = None
+        self.held = len(self.replay) >= REPLAY_LIMIT
+        if self.held:
+            self.transport.pause_reading()
+        else:
+            self.transport.resume_reading()  # the dead spare may have paused us
+        log.info("spare %s closed before the ESP answered (%s); moving Velocity %s to "
+                 "another spare with its %d bytes so far (%.1f s left)", spare.addr,
+                 spare.reason, self.addr, len(self.replay), left)
+        relay.find_spare(self)
 
     def wait_expired(self):
         self.timer = None
         if self.peer is None and not self.closing:
+            n = self.dead_spares
+            tried = f" ({n} spare{'s' if n > 1 else ''} died before the ESP answered)" if n else ""
             self.relay.limiter.log(logging.WARNING, "no spare",
-                                   "no idle spare within %g s; closing Velocity's "
-                                   "backend connection %s", self.relay.cfg.spare_wait, self.addr)
+                                   "no idle spare within %g s%s; closing Velocity's "
+                                   "backend connection %s", self.relay.cfg.spare_wait,
+                                   tried, self.addr)
             self.close("no spare available")
 
     def stop_waiting(self):
@@ -637,7 +731,7 @@ class Relay:
         self.key = key
         self.loop = None
         self.idle = collections.deque()     # authenticated idle spares, oldest first
-        self.waiters = collections.deque()  # BackendConns waiting for a spare, oldest first
+        self.waiters = collections.deque()  # BackendConns waiting for a spare, by deadline
         self.conns = set()                  # every open Conn
         self.stopping = False
         self.limiter = LogLimiter(cfg.warn_interval)
@@ -664,21 +758,41 @@ class Relay:
                          "closed the oldest")
 
     def claim_spare(self):
+        """The newest idle spare (see "Spare order" at the top), or None."""
         while self.idle:
-            spare = self.idle.popleft()
+            spare = self.idle.pop()
             if not spare.closing:
                 return spare
         return None
+
+    def find_spare(self, backend: BackendConn):
+        """Pair backend with a spare now, or queue it until one registers or
+        its deadline passes."""
+        spare = self.claim_spare()
+        if spare is not None:
+            self.pair(backend, spare)
+            return
+        # Earliest deadline first: a connection back from a dead spare has
+        # usually waited longest.
+        i = len(self.waiters)
+        while i > 0 and self.waiters[i - 1].deadline > backend.deadline:
+            i -= 1
+        self.waiters.insert(i, backend)
+        backend.timer = self.loop.call_later(max(0.0, backend.deadline - time.monotonic()),
+                                             backend.wait_expired)
+        log.debug("Velocity backend connection %s is waiting for a spare", backend.addr)
 
     def pair(self, backend: BackendConn, spare: PublicConn):
         backend.stop_waiting()
         spare.state = "paired"
         spare.paired_at = time.monotonic()
         spare.rx_at_pair = spare.rx_bytes
-        spare.transport.write(PAIR)
-        backend.link(spare)  # forwards whatever Velocity already sent
-        log.info("player attached: Velocity %s <-> spare %s (idle spares left: %d)",
-                 backend.addr, spare.addr, len(self.idle))
+        backend.link(spare)  # first, so flow control works for the write below
+        spare.transport.write(PAIR + bytes(backend.replay or b""))  # all Velocity sent so far
+        backend.attempts += 1
+        log.info("player attached: Velocity %s <-> spare %s (idle spares left: %d%s)",
+                 backend.addr, spare.addr, len(self.idle),
+                 f", attempt {backend.attempts}" if backend.attempts > 1 else "")
 
     async def housekeeping(self):
         """Keepalives and idle timeouts for spares; rate-limited log summaries."""

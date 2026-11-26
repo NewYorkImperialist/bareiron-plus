@@ -43,6 +43,7 @@
 #include "procedures.h"
 #include "serialize.h"
 #include "tunnel.h"
+#include "dimension.h"
 
 /**
  * Routes an incoming packet to its packet handler or procedure.
@@ -346,7 +347,11 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         short dz = _z - div_floor(player->z, 16);
 
         // Prevent players from leaving the world
-        if (cy < 0) {
+        if (cy < 0 && current_dimension == DIM_the_end) {
+          // The End has no floor: falling well below the island is deadly
+          if (cy < -32 && player->health != 0) hurtEntity(client_fd, -1, D_out_of_world, 255);
+          cy = 0;
+        } else if (cy < 0) {
           cy = 0;
           player->grounded_y = 0;
           sc_synchronizePlayerPosition(client_fd, cx, 0, cz, player->yaw * 180 / 127, player->pitch * 90 / 127);
@@ -375,8 +380,9 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         recenterChunks(player, _x, _z);
 
         uint32_t r = fast_rand();
-        // One in every 4 new chunks spawns a mob
-        if ((r & 3) == 0) {
+        // One in every 4 new chunks spawns a mob (Overworld mobs only, so
+        // none in the Nether or the End for now)
+        if ((r & 3) == 0 && current_dimension == DIM_overworld) {
           // The mob is placed in the middle of the new chunk row,
           // at a random position within the chunk
           short mob_x = (_x + dx * VIEW_DISTANCE) * 16 + ((r >> 4) & 15);

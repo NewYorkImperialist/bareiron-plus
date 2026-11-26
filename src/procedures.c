@@ -15,6 +15,7 @@
 #include "structures.h"
 #include "serialize.h"
 #include "procedures.h"
+#include "dimension.h"
 
 int client_states[MAX_PLAYERS * 2];
 
@@ -208,8 +209,6 @@ PlayerData *getPlayerByName (int start_offset, int end_offset, uint8_t *buffer) 
 // Marks a client as disconnected and cleans up player data
 // Whether this player slot's join has been announced on the current connection
 static uint8_t join_announced[MAX_PLAYERS];
-
-static uint8_t isInPlayState (int client_fd);
 
 void handlePlayerDisconnect (int client_fd) {
   // Search for a corresponding player in the player data array
@@ -487,9 +486,12 @@ void spawnPlayer (PlayerData *player) {
   float spawn_yaw = 0.0f, spawn_pitch = 0.0f;
 
   if (player->flags & 0x02) { // Is this a new player?
-    // Determine spawning Y coordinate based on terrain height
-    spawn_y = getHeightAt(8, 8) + 1;
-    player->y = spawn_y;
+    // World spawn on top of the terrain, or in the Nether and the End,
+    // where the group arrived
+    moveToDimensionSpawn(player);
+    spawn_x = (float)player->x + 0.5f;
+    spawn_y = player->y;
+    spawn_z = (float)player->z + 0.5f;
     player->flags &= ~0x02;
   } else { // Not a new player
     // Calculate spawn position from player data
@@ -682,19 +684,18 @@ uint8_t makeBlockChange (short x, uint8_t y, short z, uint8_t block) {
     sc_blockUpdate(player_data[i].client_fd, x, y, z, block);
   }
 
+  return storeBlockChange(x, y, z, block);
+
+}
+
+// Records a block change (and saves it) without telling any client. For
+// changes clients get with their chunks, like a dimension's arrival spot.
+uint8_t storeBlockChange (short x, uint8_t y, short z, uint8_t block) {
+
   // Calculate terrain at these coordinates and compare it to the input block.
   // Since block changes get overlayed on top of terrain, we don't want to
   // store blocks that don't differ from the base terrain.
-  ChunkAnchor anchor = {
-    x / CHUNK_SIZE,
-    z / CHUNK_SIZE
-  };
-  if (x % CHUNK_SIZE < 0) anchor.x --;
-  if (z % CHUNK_SIZE < 0) anchor.z --;
-  anchor.hash = getChunkHash(anchor.x, anchor.z);
-  anchor.biome = getChunkBiome(anchor.x, anchor.z);
-
-  uint8_t is_base_block = block == getTerrainAt(x, y, z, anchor);
+  uint8_t is_base_block = block == getTerrainBlock(x, y, z);
 
   // In the block_changes array, 0xFF indicates a missing/restored entry.
   // We track the position of the first such "gap" for when the operation
@@ -1608,7 +1609,7 @@ static uint8_t isPassiveMob (uint8_t type) {
 // Whether this client can be sent entity packets. Players get a client_fd
 // at login, but play packets sent during login or configuration break the
 // connection, so wait for the play state.
-static uint8_t isInPlayState (int client_fd) {
+uint8_t isInPlayState (int client_fd) {
   return client_fd != -1 && getClientState(client_fd) == STATE_PLAY;
 }
 
@@ -1690,6 +1691,15 @@ static void broadcastMobMovement () {
     }
   }
 
+}
+
+// Removes every mob, e.g. when the group changes dimension. Clients drop
+// their entities along with the old dimension, so nothing needs to be sent.
+void removeAllMobs () {
+  for (int i = 0; i < MAX_MOBS; i ++) {
+    mob_data[i].type = 0;
+    mob_render.flags[i] = 0;
+  }
 }
 
 void spawnMob (uint8_t type, short x, uint8_t y, short z, uint8_t health) {
@@ -2144,6 +2154,9 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
         // Killed by being near a cactus
         strcpy((char *)recv_buffer + player_name_len, " was pricked to death");
         recv_buffer[player_name_len + 21] = '\0';
+      } else if (damage_type == D_out_of_world) {
+        // Fell into the End's void
+        strcpy((char *)recv_buffer + player_name_len, " fell out of the world");
       } else {
         // Unknown death reason
         strcpy((char *)recv_buffer + player_name_len, " died");

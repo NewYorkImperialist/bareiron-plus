@@ -2,15 +2,34 @@
 
 #ifdef SYNC_WORLD_TO_DISK
 
+#include <stdio.h>
+#include <string.h>
+
 #ifdef ESP_PLATFORM
   #include "esp_littlefs.h"
-  #define FILE_PATH "/littlefs/world.bin"
-  #define LOG_PATH "/littlefs/world.log"
+  #define FS_DIR "/littlefs/"
 #else
-  #include <stdio.h>
-  #define FILE_PATH "world.bin"
-  #define LOG_PATH "world.log"
+  #define FS_DIR ""
 #endif
+#define FILE_PATH FS_DIR "world.bin"
+#define LOG_PATH FS_DIR "world.log"
+// The loaded dimension and where the group arrived in each (dimension.c)
+#define DIM_PATH FS_DIR "dim.bin"
+
+#include "tools.h"
+#include "registries.h"
+#include "serialize.h"
+#include "dimension.h"
+
+/*
+ * Every dimension has its own block changes and journal. The Overworld's
+ * are the first part of world.bin (player data follows) and world.log, the
+ * same files as before there were dimensions. The Nether's and the End's
+ * files hold only block changes, and get created the first time something
+ * there is saved. Only the loaded dimension's changes are in memory.
+ */
+static const char *const block_paths[DIMENSION_COUNT] = { FILE_PATH, FS_DIR "nether.bin", FS_DIR "end.bin" };
+static const char *const journal_paths[DIMENSION_COUNT] = { LOG_PATH, FS_DIR "nether.log", FS_DIR "end.log" };
 
 /*
  * Block changes are appended to a small journal file (world.log) instead of
@@ -35,40 +54,159 @@ static int journal_entries = 0;
 static int journal_dirty = 0;
 static int64_t last_journal_sync_time = 0;
 
-// Rewrites the block changes section of world.bin and empties the journal
+// Rewrites the loaded dimension's block changes file (for the Overworld,
+// the block changes section of world.bin) and empties its journal
 static int compactJournal () {
   if (journal) { fclose(journal); journal = NULL; }
-  FILE *file = fopen(FILE_PATH, "r+b");
-  if (!file) { perror("Failed to open world.bin for compaction"); return 1; }
+  const char *path = block_paths[current_dimension];
+  FILE *file = fopen(path, "r+b");
+  // The Nether's and the End's files don't exist until their first save
+  if (!file && current_dimension != DIM_overworld) file = fopen(path, "wb");
+  if (!file) { perror("Failed to open the block changes file for compaction"); return 1; }
   size_t written = fwrite(block_changes, 1, sizeof(block_changes), file);
   fclose(file);
-  if (written != sizeof(block_changes)) { perror("Failed to compact world.bin"); return 1; }
-  journal = fopen(LOG_PATH, "wb");
+  if (written != sizeof(block_changes)) { perror("Failed to compact the block changes file"); return 1; }
+  journal = fopen(journal_paths[current_dimension], "wb");
   journal_entries = 0;
   journal_dirty = 0;
   return journal == NULL;
 }
 
-// Applies journal entries left over from the previous run
-static void replayJournal () {
-  FILE *log = fopen(LOG_PATH, "rb");
-  if (!log) return;
+// Applies the loaded dimension's journal entries saved since its file was
+// last compacted. Returns how many entries the journal holds; *torn is set
+// if it ends partway through one (power was lost while appending).
+static int replayJournal (int *torn) {
+  if (torn) *torn = 0;
+  FILE *log = fopen(journal_paths[current_dimension], "rb");
+  if (!log) return 0;
   JournalEntry entry;
-  int replayed = 0;
-  while (fread(&entry, sizeof(entry), 1, log) == 1) {
+  int entries = 0, replayed = 0;
+  size_t got;
+  while ((got = fread(&entry, 1, sizeof(entry), log)) == sizeof(entry)) {
+    entries ++;
     if (entry.index >= MAX_BLOCK_CHANGES) continue;
     block_changes[entry.index] = entry.change;
     replayed ++;
   }
   fclose(log);
+  if (torn) *torn = got != 0;
   printf("Replayed %d block changes from the journal\n", replayed);
+  return entries;
 }
 
-#include "tools.h"
-#include "registries.h"
-#include "serialize.h"
-
 int64_t last_disk_sync_time = 0;
+
+// Finds the index of the last occupied entry to recover block_changes_count
+static void recoverBlockChangesCount () {
+  block_changes_count = 0;
+  for (int i = 0; i < MAX_BLOCK_CHANGES; i ++) {
+    if (block_changes[i].block == 0xFF) continue;
+    if (block_changes[i].block == B_chest) i += 14;
+    if (i >= block_changes_count) block_changes_count = i + 1;
+  }
+}
+
+// Reads the loaded dimension's block changes file into block_changes, if
+// the file exists yet. A short file leaves the rest of the entries as they
+// were (cleared).
+static void readBlockFile () {
+  FILE *file = fopen(block_paths[current_dimension], "rb");
+  if (!file) return;
+  size_t read = fread(block_changes, 1, sizeof(block_changes), file);
+  fclose(file);
+  if (read != sizeof(block_changes)) {
+    printf("Read only %u of %u bytes of %s\n", (unsigned)read, (unsigned)sizeof(block_changes), block_paths[current_dimension]);
+  }
+}
+
+/*
+ * dim.bin: which dimension the group is in and where it arrived in each.
+ * A dimension switch writes it twice: first with `pending` set to the
+ * target (before anyone is moved), and once everything is saved, with
+ * `current` set to the target as well. If power is lost in between, the
+ * next boot finishes the switch (initSerializer). Without dim.bin the
+ * world starts in the Overworld, as it did before dimensions.
+ */
+typedef struct {
+  char magic[4];
+  uint8_t current;
+  uint8_t pending;
+  uint8_t reserved[2];
+  DimensionAnchor anchor[DIMENSION_COUNT];
+} __attribute__((packed)) DimensionFile;
+
+static const char dim_magic[4] = { 'D', 'I', 'M', '1' };
+
+void writeDimensionState (uint8_t current, uint8_t pending) {
+  DimensionFile state = { .current = current, .pending = pending };
+  memcpy(state.magic, dim_magic, sizeof(dim_magic));
+  memcpy(state.anchor, dimension_anchor, sizeof(state.anchor));
+  FILE *file = fopen(DIM_PATH, "wb");
+  if (!file) { perror("Failed to open dim.bin for writing"); return; }
+  if (fwrite(&state, 1, sizeof(state), file) != sizeof(state)) perror("Failed to write dim.bin");
+  fflush(file);
+  fsync(fileno(file));
+  fclose(file);
+}
+
+// Loads dim.bin into current_dimension and dimension_anchor. Returns the
+// target of an unfinished switch, which is current_dimension if there's none.
+static uint8_t readDimensionState () {
+  DimensionFile state;
+  FILE *file = fopen(DIM_PATH, "rb");
+  if (!file) return current_dimension;
+  size_t read = fread(&state, 1, sizeof(state), file);
+  fclose(file);
+  if (
+    read != sizeof(state) || memcmp(state.magic, dim_magic, sizeof(dim_magic)) != 0 ||
+    state.current >= DIMENSION_COUNT || state.pending >= DIMENSION_COUNT
+  ) {
+    printf("dim.bin is damaged, starting in the Overworld\n");
+    return current_dimension;
+  }
+  current_dimension = state.current;
+  memcpy(dimension_anchor, state.anchor, sizeof(dimension_anchor));
+  return state.pending;
+}
+
+// Before the group leaves the loaded dimension: commits its journal to
+// flash and closes it. Its file and journal then hold all of its changes.
+void saveDimensionBlocks () {
+  if (!journal) return;
+  fflush(journal);
+  fsync(fileno(journal));
+  fclose(journal);
+  journal = NULL;
+  journal_entries = 0;
+  journal_dirty = 0;
+}
+
+// Loads the saved block changes of current_dimension into block_changes,
+// which must be cleared, and opens its journal to append to
+void loadDimensionBlocks () {
+  readBlockFile();
+  int torn;
+  int entries = replayJournal(&torn);
+  recoverBlockChangesCount();
+  // A journal that ends partway through an entry can't be appended to:
+  // fold it into the file and start a clean one
+  if (torn) {
+    if (compactJournal()) perror("Failed to compact the block change journal");
+    return;
+  }
+  journal = fopen(journal_paths[current_dimension], "ab");
+  journal_entries = entries;
+  journal_dirty = 0;
+  if (!journal) perror("Failed to open the block change journal");
+}
+
+// Commits the journal to flash now, instead of within the next second
+void syncJournal () {
+  if (!journal) return;
+  fflush(journal);
+  fsync(fileno(journal));
+  journal_dirty = 0;
+}
 
 // Restores world data from disk, or writes world file if it doesn't exist
 int initSerializer () {
@@ -91,24 +229,30 @@ int initSerializer () {
     }
   #endif
 
+  // Which dimension the group is in. If power was lost during a switch,
+  // the switch is finished: its target gets loaded and everyone moved there.
+  uint8_t pending = readDimensionState();
+  uint8_t finish_switch = pending != current_dimension;
+  current_dimension = pending;
+
   // Attempt to open existing world file
   FILE *file = fopen(FILE_PATH, "rb");
   if (file) {
 
-    // Read block changes from the start of the file directly into memory
-    size_t read = fread(block_changes, 1, sizeof(block_changes), file);
-    if (read != sizeof(block_changes)) {
-      printf("Read %u bytes from \"world.bin\", expected %u (block changes). Aborting.\n", read, sizeof(block_changes));
-      fclose(file);
-      return 1;
-    }
-    // Apply changes saved to the journal since world.bin was last compacted
-    replayJournal();
-    // Find the index of the last occupied entry to recover block_changes_count
-    for (int i = 0; i < MAX_BLOCK_CHANGES; i ++) {
-      if (block_changes[i].block == 0xFF) continue;
-      if (block_changes[i].block == B_chest) i += 14;
-      if (i >= block_changes_count) block_changes_count = i + 1;
+    // The Overworld's block changes are at the start of the file. In the
+    // Nether or the End, they stay on flash until the group comes back.
+    size_t read;
+    if (current_dimension == DIM_overworld) {
+      // Read block changes from the start of the file directly into memory
+      read = fread(block_changes, 1, sizeof(block_changes), file);
+      if (read != sizeof(block_changes)) {
+        printf("Read %u bytes from \"world.bin\", expected %u (block changes). Aborting.\n", read, sizeof(block_changes));
+        fclose(file);
+        return 1;
+      }
+      // Apply changes saved to the journal since world.bin was last compacted
+      replayJournal(NULL);
+      recoverBlockChangesCount();
     }
     // Seek past block changes to start reading player data
     if (fseek(file, sizeof(block_changes), SEEK_SET) != 0) {
@@ -169,7 +313,21 @@ int initSerializer () {
 
   }
 
-  // Fold any journal into world.bin and start a fresh, empty one
+  // The Nether's and the End's block changes have files of their own
+  if (current_dimension != DIM_overworld) {
+    readBlockFile();
+    replayJournal(NULL);
+    recoverBlockChangesCount();
+  }
+
+  if (finish_switch) {
+    printf("Finishing the interrupted switch to dimension %d\n", current_dimension);
+    placeAllPlayersAtArrival();
+    writePlayerDataToDisk();
+    writeDimensionState(current_dimension, current_dimension);
+  }
+
+  // Fold any journal into its file and start a fresh, empty one
   if (compactJournal()) {
     perror("Failed to open the block change journal. Aborting.");
     return 1;

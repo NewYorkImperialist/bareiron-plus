@@ -24,6 +24,7 @@
 #include "crafting.h"
 #include "procedures.h"
 #include "packets.h"
+#include "dimension.h"
 
 // S->C Status Response (server list ping)
 int sc_statusResponse (int client_fd) {
@@ -187,38 +188,21 @@ int sc_finishConfiguration (int client_fd) {
   return 0;
 }
 
-// S->C Login (play)
-int sc_loginPlay (int client_fd) {
-
-  writeVarInt(client_fd, 47 + sizeVarInt(MAX_PLAYERS) + sizeVarInt(VIEW_DISTANCE) * 2);
-  writeByte(client_fd, 0x2B);
-  // entity id
-  writeUint32(client_fd, client_fd);
-  // hardcore
-  writeByte(client_fd, false);
-  // dimensions
-  writeVarInt(client_fd, 1);
-  writeVarInt(client_fd, 9);
-  const char *dimension = "overworld";
-  send_all(client_fd, dimension, 9);
-  // maxplayers
-  writeVarInt(client_fd, MAX_PLAYERS);
-  // view distance
-  writeVarInt(client_fd, VIEW_DISTANCE);
-  // sim distance
-  writeVarInt(client_fd, VIEW_DISTANCE);
-  // reduced debug info
-  writeByte(client_fd, 0);
-  // respawn screen
-  writeByte(client_fd, true);
-  // limited crafting
-  writeByte(client_fd, false);
-  // dimension id (from server-sent registries)
-  // the server only sends "overworld"
-  writeVarInt(client_fd, 0);
+// The fields Login (play) and Respawn share ("CommonPlayerSpawnInfo"),
+// for the given dimension
+static int spawnInfoSize (uint8_t dimension) {
+  int name_len = strlen(dimensionName(dimension));
+  return sizeVarInt(dimension) + sizeVarInt(name_len) + name_len + 8 + 5 +
+    sizeVarInt(0) + sizeVarInt(dimensionSeaLevel(dimension));
+}
+static void writeSpawnInfo (int client_fd, uint8_t dimension) {
+  const char *name = dimensionName(dimension);
+  int name_len = strlen(name);
+  // dimension type id (from server-sent registries, DIM_*)
+  writeVarInt(client_fd, dimension);
   // dimension name
-  writeVarInt(client_fd, 9);
-  send_all(client_fd, dimension, 9);
+  writeVarInt(client_fd, name_len);
+  send_all(client_fd, name, name_len);
   // hashed seed
   writeUint64(client_fd, 0x0123456789ABCDEF);
   // gamemode
@@ -234,7 +218,47 @@ int sc_loginPlay (int client_fd) {
   // portal cooldown
   writeVarInt(client_fd, 0);
   // sea level
-  writeVarInt(client_fd, 63);
+  writeVarInt(client_fd, dimensionSeaLevel(dimension));
+}
+
+// S->C Login (play)
+int sc_loginPlay (int client_fd) {
+
+  // Every dimension the server has, by name
+  int names_size = sizeVarInt(DIMENSION_COUNT);
+  for (int i = 0; i < DIMENSION_COUNT; i ++) {
+    int name_len = strlen(dimensionName(i));
+    names_size += sizeVarInt(name_len) + name_len;
+  }
+
+  writeVarInt(client_fd, 6 + names_size + sizeVarInt(MAX_PLAYERS) + sizeVarInt(VIEW_DISTANCE) * 2 + 3 + spawnInfoSize(current_dimension) + 1);
+  writeByte(client_fd, 0x2B);
+  // entity id
+  writeUint32(client_fd, client_fd);
+  // hardcore
+  writeByte(client_fd, false);
+  // dimensions
+  writeVarInt(client_fd, DIMENSION_COUNT);
+  for (int i = 0; i < DIMENSION_COUNT; i ++) {
+    const char *name = dimensionName(i);
+    int name_len = strlen(name);
+    writeVarInt(client_fd, name_len);
+    send_all(client_fd, name, name_len);
+  }
+  // maxplayers
+  writeVarInt(client_fd, MAX_PLAYERS);
+  // view distance
+  writeVarInt(client_fd, VIEW_DISTANCE);
+  // sim distance
+  writeVarInt(client_fd, VIEW_DISTANCE);
+  // reduced debug info
+  writeByte(client_fd, 0);
+  // respawn screen
+  writeByte(client_fd, true);
+  // limited crafting
+  writeByte(client_fd, false);
+  // the dimension everyone is in
+  writeSpawnInfo(client_fd, current_dimension);
   // secure chat
   writeByte(client_fd, 0);
 
@@ -463,7 +487,112 @@ static void sc_updateLight (int client_fd, int _x, int _z) {
   sendCompressedPacket(client_fd, d.out, d.pos, d.raw_len);
 }
 
+// Whether any block change falls in the 16x16x16 section at x0, cy, z0
+static int sectionHasBlockChanges (int x0, int cy, int z0) {
+  for (int b = 0; b < block_changes_count; b ++) {
+    if (block_changes[b].block == 0xFF) continue;
+    if (block_changes[b].x >= x0 && block_changes[b].x < x0 + 16 &&
+        block_changes[b].y >= cy && block_changes[b].y < cy + 16 &&
+        block_changes[b].z >= z0 && block_changes[b].z < z0 + 16) return 1;
+  }
+  return 0;
+}
+
+// Sending block updates changes light prediciton on the client.
+// Light-emitting blocks are omitted from chunk data so that they can
+// be overlayed here. This seems to be cheaper than sending actual
+// block light data.
+static void sendBlockUpdateOverlay (int client_fd, int x, int z) {
+  for (int i = 0; i < block_changes_count; i ++) {
+    #ifdef ALLOW_CHESTS
+      if (block_changes[i].block != B_torch && block_changes[i].block != B_chest) continue;
+    #else
+      if (block_changes[i].block != B_torch) continue;
+    #endif
+    if (block_changes[i].x < x || block_changes[i].x >= x + 16) continue;
+    if (block_changes[i].z < z || block_changes[i].z >= z + 16) continue;
+    sc_blockUpdate(client_fd, block_changes[i].x, block_changes[i].y, block_changes[i].z, block_changes[i].block);
+  }
+}
+
+/*
+ * Chunk Data for the Nether and the End: 16 sections, Y 0 to 255. Neither
+ * has sky light, so there's no Update Light packet and the chunk's own
+ * light data is empty (block light from lava or glowstone isn't sent).
+ * Sections with no terrain and no block changes go out as plain air.
+ */
+static int sc_chunkDataOtherDimension (int client_fd, int _x, int _z) {
+
+  int x = _x * 16, z = _z * 16;
+  uint16_t air = getDimensionAirSections(x, z);
+  // Biome for the sections that are all air
+  uint8_t biome = getDimensionBiome(x, z);
+
+  uint16_t built = 0; // Sections with blocks in them
+  int built_count = 0;
+  for (int i = 0; i < 16; i ++) {
+    if (!(air & (1u << i)) || sectionHasBlockChanges(x, i * 16, z)) {
+      built |= 1u << i;
+      built_count ++;
+    }
+  }
+
+  const int chunk_data_size = (4101 + sizeVarInt(256) + sizeof(network_block_palette)) * built_count + 6 * (16 - built_count);
+  const int light_data_size = 6; // no light arrays at all
+
+  writeVarInt(client_fd, 11 + sizeVarInt(chunk_data_size) + chunk_data_size + light_data_size);
+  writeByte(client_fd, 0x27);
+
+  writeUint32(client_fd, _x);
+  writeUint32(client_fd, _z);
+
+  writeVarInt(client_fd, 0); // omit heightmaps
+
+  writeVarInt(client_fd, chunk_data_size);
+
+  for (int i = 0; i < 16; i ++) {
+    if (!(built & (1u << i))) {
+      writeUint16(client_fd, 0); // no non-air blocks
+      writeByte(client_fd, 0); // single-value palette
+      writeVarInt(client_fd, 0); // air
+      writeByte(client_fd, 0); // biome bits
+      writeByte(client_fd, biome); // biome palette
+      continue;
+    }
+    writeUint16(client_fd, 4096); // block count
+    writeByte(client_fd, 8); // bits per entry
+    writeVarInt(client_fd, 256); // block palette length
+    // block palette as varint buffer
+    send_all(client_fd, network_block_palette, sizeof(network_block_palette));
+    // chunk section buffer
+    uint8_t section_biome = buildDimensionSection(x, i * 16, z);
+    send_all(client_fd, chunk_section, 4096);
+    // biome data
+    writeByte(client_fd, 0); // bits per entry
+    writeByte(client_fd, section_biome); // biome palette
+    // yield to idle task
+    task_yield();
+  }
+
+  writeVarInt(client_fd, 0); // omit block entities
+
+  writeVarInt(client_fd, 0); // sky light mask
+  writeVarInt(client_fd, 0); // block light mask
+  writeVarInt(client_fd, 0); // empty sky light mask
+  writeVarInt(client_fd, 0); // empty block light mask
+  writeVarInt(client_fd, 0); // sky light arrays
+  writeVarInt(client_fd, 0); // block light arrays
+
+  sendBlockUpdateOverlay(client_fd, x, z);
+
+  return 0;
+
+}
+
 int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
+
+  // The Nether and the End are 16 sections tall and have no sky light
+  if (current_dimension != DIM_overworld) return sc_chunkDataOtherDimension(client_fd, _x, _z);
 
   // Find which of the 20 terrain sections are pure air (entirely above the
   // ground + trees, with no player changes). Those are sent as a tiny
@@ -476,14 +605,7 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
   for (int i = 0; i < 20; i ++) {
     int cy = i * 16;
     if (cy <= max_height + 8) continue;
-    int changed = 0;
-    for (int b = 0; b < block_changes_count; b ++) {
-      if (block_changes[b].block == 0xFF) continue;
-      if (block_changes[b].x >= x0 && block_changes[b].x < x0 + 16 &&
-          block_changes[b].y >= cy && block_changes[b].y < cy + 16 &&
-          block_changes[b].z >= z0 && block_changes[b].z < z0 + 16) { changed = 1; break; }
-    }
-    if (!changed) { air_sections |= 1u << i; air_count ++; }
+    if (!sectionHasBlockChanges(x0, cy, z0)) { air_sections |= 1u << i; air_count ++; }
   }
 
   const int chunk_data_size = (4101 + sizeVarInt(256) + sizeof(network_block_palette)) * (20 - air_count) + 6 * (12 + air_count);
@@ -565,20 +687,7 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z) {
 
   sc_updateLight(client_fd, _x, _z);
 
-  // Sending block updates changes light prediciton on the client.
-  // Light-emitting blocks are omitted from chunk data so that they can
-  // be overlayed here. This seems to be cheaper than sending actual
-  // block light data.
-  for (int i = 0; i < block_changes_count; i ++) {
-    #ifdef ALLOW_CHESTS
-      if (block_changes[i].block != B_torch && block_changes[i].block != B_chest) continue;
-    #else
-      if (block_changes[i].block != B_torch) continue;
-    #endif
-    if (block_changes[i].x < x || block_changes[i].x >= x + 16) continue;
-    if (block_changes[i].z < z || block_changes[i].z >= z + 16) continue;
-    sc_blockUpdate(client_fd, block_changes[i].x, block_changes[i].y, block_changes[i].z, block_changes[i].block);
-  }
+  sendBlockUpdateOverlay(client_fd, x, z);
 
   return 0;
 
@@ -797,6 +906,9 @@ int cs_clickContainer (int client_fd) {
 
     #ifdef ALLOW_CHESTS
     if (window_id == 2 && slot > 40) {
+      // No chest open (anymore): a dimension switch closes it, and a click
+      // may still have been on its way
+      if (!(player->flags & 0x80)) return 1;
       // Get item pointers from the player's storage pointer
       // See the handlePlayerUseItem function for more info on this hack
       p_item = (uint16_t *)(storage_ptr + (slot - 41) * 3);
@@ -1222,38 +1334,23 @@ int sc_setHealth (int client_fd, uint8_t health, uint8_t food, uint16_t saturati
   return 0;
 }
 
-// S->C Respawn
-int sc_respawn (int client_fd) {
+// S->C Respawn, into the given dimension. data_kept: 0x01 keeps attributes,
+// 0x02 entity data. Vanilla sends 0x03 when changing dimension, 0 on death.
+int sc_respawnDimension (int client_fd, uint8_t dimension, uint8_t data_kept) {
 
-  writeVarInt(client_fd, 28);
+  writeVarInt(client_fd, 1 + spawnInfoSize(dimension) + 1);
   writeByte(client_fd, 0x4B);
 
-  // dimension id (from server-sent registries)
-  writeVarInt(client_fd, 0);
-  // dimension name
-  const char *dimension = "overworld";
-  writeVarInt(client_fd, 9);
-  send_all(client_fd, dimension, 9);
-  // hashed seed
-  writeUint64(client_fd, 0x0123456789ABCDEF);
-  // gamemode
-  writeByte(client_fd, GAMEMODE);
-  // previous gamemode
-  writeByte(client_fd, 0xFF);
-  // is debug
-  writeByte(client_fd, 0);
-  // is flat
-  writeByte(client_fd, 0);
-  // has death location
-  writeByte(client_fd, 0);
-  // portal cooldown
-  writeVarInt(client_fd, 0);
-  // sea level
-  writeVarInt(client_fd, 63);
+  writeSpawnInfo(client_fd, dimension);
   // data kept
-  writeByte(client_fd, 0);
+  writeByte(client_fd, data_kept);
 
   return 0;
+}
+
+// S->C Respawn after death, in the dimension everyone is in
+int sc_respawn (int client_fd) {
+  return sc_respawnDimension(client_fd, current_dimension, 0);
 }
 
 // C->S Client Status
@@ -1267,6 +1364,18 @@ int cs_clientStatus (int client_fd) {
   if (id == 0) {
     // Only the dead can respawn (vanilla ignores this otherwise)
     if (player->health != 0) return 0;
+    #if !RESPAWN_IN_CURRENT_DIMENSION
+    // Dying in the Nether or the End takes everyone back to the Overworld:
+    // the others to where they left it, this player to world spawn
+    if (current_dimension != DIM_overworld) {
+      respawnPlayer(player);
+      int x, y, z;
+      getDefaultArrival(DIM_overworld, player->x, player->y, player->z, &x, &y, &z);
+      switchDimension(DIM_overworld, x, y, z, NULL);
+      sc_changeDifficulty(client_fd, difficulty);
+      return 0;
+    }
+    #endif
     sc_respawn(client_fd);
     // Their items were already kept or cleared when they died
     respawnPlayer(player);
@@ -1397,9 +1506,8 @@ int cs_chat (int client_fd) {
   // the chunks around you. Both rerun the normal spawn sequence.
   if (!strncmp((char *)recv_buffer, "!spawn", 6) || !strncmp((char *)recv_buffer, "!reload", 7)) {
     if (recv_buffer[1] == 's') {
-      player->x = 8;
-      player->z = 8;
-      player->y = getHeightAt(8, 8) + 1;
+      // World spawn, or in the Nether and the End, where the group arrived
+      moveToDimensionSpawn(player);
     }
     spawnPlayer(player);
     goto cleanup;
@@ -1483,10 +1591,10 @@ int cs_chat (int client_fd) {
     }
     if (!strncmp(cmd, "!stats", 6)) {
       #ifdef ESP_PLATFORM
-      int n = snprintf(reply, sizeof(reply), "§7players=%d heap=%u blocks=%d/%d",
-        client_count, (unsigned)esp_get_free_heap_size(), block_changes_count, MAX_BLOCK_CHANGES);
+      int n = snprintf(reply, sizeof(reply), "§7players=%d heap=%u blocks=%d/%d dim=%s",
+        client_count, (unsigned)esp_get_free_heap_size(), block_changes_count, MAX_BLOCK_CHANGES, dimensionName(current_dimension));
       #else
-      int n = snprintf(reply, sizeof(reply), "§7players=%d blocks=%d/%d", client_count, block_changes_count, MAX_BLOCK_CHANGES);
+      int n = snprintf(reply, sizeof(reply), "§7players=%d blocks=%d/%d dim=%s", client_count, block_changes_count, MAX_BLOCK_CHANGES, dimensionName(current_dimension));
       #endif
       sc_systemChat(client_fd, reply, n);
       goto cleanup;
@@ -1522,12 +1630,14 @@ int cs_chat (int client_fd) {
       sc_systemChat(client_fd, reply, n);
       goto cleanup;
     }
+    if (!strncmp(cmd, "!dim", 4)) { handleDimensionCommand(player, cmd + 4); goto cleanup; }
     if (!strncmp(cmd, "!help", 5)) {
-      const char owner_help[] = "§7Owner commands:\n"
+      static const char owner_help[] = "§7Owner commands:\n"
       "  !heal  !fly  !kit  !day  !night  !stats  !keepinv\n"
       "  !difficulty [peaceful|easy|normal|hard]\n"
       "  !give <item id> [count]  (e.g. 862 = diamond)\n"
       "  !tp <player>  !kick <player>\n"
+      "  !dim <overworld|nether|end>  (takes everyone)\n"
       "  !msg <player> <message>";
       sc_systemChat(client_fd, (char *)owner_help, (uint16_t)sizeof(owner_help) - 1);
       goto cleanup;
