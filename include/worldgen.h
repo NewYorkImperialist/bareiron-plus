@@ -3,32 +3,31 @@
 
 #include <stdint.h>
 
-typedef struct {
-  short x;
-  short z;
-  uint32_t hash;
-  uint8_t biome;
-} ChunkAnchor;
-
-typedef struct {
-  short x;
-  uint8_t y;
-  short z;
-  uint8_t variant;
-} ChunkFeature;
-
+// A hash of an 8x8 column area and the world seed (ore veins)
 uint32_t getChunkHash (short x, short z);
-uint8_t getChunkBiome (short x, short z);
-uint8_t getHeightAtFromHash (int rx, int rz, int _x, int _z, uint32_t chunk_hash, uint8_t biome);
+// Overworld terrain height (the top solid block) at x, z, without caves,
+// lakes, structures or block changes
 uint8_t getHeightAt (int x, int z);
+// The Overworld's own terrain at x, y, z, without structures or block
+// changes, for features that look at the ground (dungeons); h is
+// getHeightAt(x, z)
+block_t getBaseTerrainAt (int x, int y, int z, int h);
+// The Overworld biome (W_*) at x, z (one per 4x4 column cell)
+uint8_t getOverworldBiome (int x, int z);
+// Whether a biome is cold enough to snow (frozen water, snowy ground)
+uint8_t isColdBiome (uint8_t biome);
 int prepareChunkColumn (int cx, int cz);
-uint8_t getTerrainAt (int x, int y, int z, ChunkAnchor anchor);
+// The biome of 4x4 cell i, j (0 to 3, X and Z) of the column last prepared
+uint8_t getPreparedCellBiome (int i, int j);
 // The loaded dimension's terrain, without block changes
-uint8_t getTerrainBlock (int x, int y, int z);
+block_t getTerrainBlock (int x, int y, int z);
+// getTerrainBlock for Y y0 to y0 + n - 1 of one column, into out (the
+// Overworld's column is worked out once)
+void getTerrainColumn (int x, int z, int y0, int n, block_t *out);
 // The block players see: block changes, then the loaded dimension's terrain
-uint8_t getBlockAt (int x, int y, int z);
+block_t getBlockAt (int x, int y, int z);
 
-extern uint8_t chunk_section[4096];
+extern block_t chunk_section[4096];
 uint8_t buildChunkSection (int cx, int cy, int cz);
 void applyBlockChanges (int cx, int cy, int cz);
 

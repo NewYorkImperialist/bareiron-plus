@@ -3,6 +3,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <math.h>
 
 #ifndef CLOCK_REALTIME
 #define CLOCK_REALTIME 0
@@ -35,15 +36,23 @@
 #endif
 
 #include "globals.h"
+#include "stronghold.h"
+#include "drops.h"
+#include "explosion.h"
 #include "tools.h"
 #include "varnum.h"
 #include "packets.h"
 #include "worldgen.h"
 #include "registries.h"
 #include "procedures.h"
+#include "mobs.h"
+#include "vanilla.h"
 #include "serialize.h"
 #include "tunnel.h"
 #include "dimension.h"
+#include "blockstore.h"
+#include "throwables.h"
+#include "recover.h"
 
 /**
  * Routes an incoming packet to its packet handler or procedure.
@@ -70,6 +79,18 @@
  * Why have I not done this yet? Well, I'm close to uploading the video,
  * and I don't want to risk refactoring anything this close to release.
  */
+// S->C Login Disconnect: reason (a JSON text component) on the player's
+// screen, then the main loop sees the closed connection and cleans up
+static void loginDisconnect (int client_fd, const char *reason, int len) {
+  writeVarInt(client_fd, 1 + sizeVarInt(len) + len);
+  writeVarInt(client_fd, 0x00);
+  writeVarInt(client_fd, len);
+  send_all(client_fd, reason, len);
+  flush_send();
+  shutdownClient(client_fd);
+  recv_count = 0;
+}
+
 void handlePacket (int client_fd, int length, int packet_id, int state) {
 
   // Count the amount of bytes received to catch length discrepancies
@@ -86,6 +107,14 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         uint8_t uuid[16];
         char name[16];
         if (cs_loginStart(client_fd, uuid, name)) break;
+        // Low on memory (recover.c): turned away like at a full vanilla
+        // server ("The server is full!") until free heap is back
+        if (recoverShedding()) {
+          printf("[RECOVER] heap low: turned %s away (server full)\n", name);
+          const char reason[] = "{\"translate\":\"multiplayer.disconnect.server_full\"}";
+          loginDisconnect(client_fd, reason, sizeof(reason) - 1);
+          return;
+        }
         #ifdef WHITELIST
         if (!nameInList(WHITELIST, name)) {
           printf("Rejected %s: not on whitelist\n", name);
@@ -97,11 +126,12 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
           send_all(client_fd, reason, sizeof(reason) - 1);
           flush_send();
           // The main loop sees the closed connection and cleans up
-          shutdown(client_fd, SHUT_RDWR);
+          shutdownClient(client_fd);
           recv_count = 0;
           return;
         }
         #endif
+        kickDuplicateLogin(client_fd, uuid);
         if (reservePlayerData(client_fd, uuid, name)) {
           recv_count = 0;
           return;
@@ -160,36 +190,25 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         PlayerData *player;
         if (getPlayerData(client_fd, &player)) break;
 
+        // VM terrain proxy: offer the world; until it answers, chunks as usual
+        sc_terrainSync(client_fd);
+
+        // The /commands this player can use, for the client's autocomplete
+        sc_declareCommands(client_fd);
+
         // Send full client spawn sequence
         spawnPlayer(player);
 
-        // Register all existing players and spawn their entities
+        // Register all existing players (the Tab list is global, like
+        // vanilla). Their entities, the mobs, drops and primed TNT of the
+        // player's dimension follow.
         for (int i = 0; i < MAX_PLAYERS; i ++) {
           if (player_data[i].client_fd == -1) continue;
           // Note that this will also filter out the joining player
           if (player_data[i].flags & 0x20) continue;
           sc_playerInfoUpdateAddPlayer(client_fd, player_data[i]);
-          sc_spawnEntityPlayer(client_fd, player_data[i]);
         }
-
-        // Send information about all other entities (mobs):
-        // Use a random number for the first half of the UUID
-        uint8_t uuid[16] = { 0 };
-        uint32_t r = fast_rand();
-        memcpy(uuid, &r, 4);
-        // Send allocated living mobs, use ID for second half of UUID
-        for (int i = 0; i < MAX_MOBS; i ++) {
-          if (mob_data[i].type == 0) continue;
-          if ((mob_data[i].data & 31) == 0) continue;
-          memcpy(uuid + 4, &i, 4);
-          // For more info on the arguments here, see the spawnMob function
-          sc_spawnEntity(
-            client_fd, -2 - i, uuid,
-            mob_data[i].type, (double)mob_data[i].x + 0.5, mob_data[i].y, (double)mob_data[i].z + 0.5,
-            0, 0
-          );
-          broadcastMobMetadata(client_fd, -2 - i);
-        }
+        sendDimensionEntitiesTo(player);
 
       }
       break;
@@ -200,6 +219,11 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         printf("  Finishing configuration\n\n");
         sc_finishConfiguration(client_fd);
       }
+      break;
+
+    case 0x06:
+      // A /command (the client autocompletes from Declare Commands)
+      if (state == STATE_PLAY) cs_chatCommand(client_fd);
       break;
 
     case 0x08:
@@ -232,6 +256,10 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
       if (state == STATE_PLAY) cs_interact(client_fd);
       break;
 
+    case 0x32:
+      if (state == STATE_PLAY) cs_selectTrade(client_fd);
+      break;
+
     case 0x1D:
     case 0x1E:
     case 0x1F:
@@ -251,18 +279,88 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         PlayerData *player;
         if (getPlayerData(client_fd, &player)) break;
 
-        uint8_t block_feet = getBlockAt(player->x, player->y, player->z);
-        uint8_t swimming = block_feet >= B_water && block_feet < B_water + 8;
-
-        // Handle fall damage
-        if (on_ground) {
-          int16_t damage = player->grounded_y - player->y - 3;
-          if (damage > 0 && (GAMEMODE == 0 || GAMEMODE == 2) && !swimming) {
-            hurtEntity(client_fd, -1, D_fall, damage);
+        // Positions the server can't hold: NaN, infinities and beyond the
+        // world's edge (vanilla kicks for these). Rotations are clamped.
+        // (NaN fails every comparison.)
+        if (packet_id == 0x1D || packet_id == 0x1E) {
+          if (!(x > -3.0e7 && x < 3.0e7 && y > -1.0e5 && y < 1.0e5 && z > -3.0e7 && z < 3.0e7)) break;
+          // Positions are kept as shorts: past WORLD_EDGE, x and z would
+          // wrap around (other chunks, digs landing 65536 blocks away).
+          // Keep the player inside, like the build height below.
+          if (x < -WORLD_EDGE || x > WORLD_EDGE || z < -WORLD_EDGE || z > WORLD_EDGE) {
+            x = x < -WORLD_EDGE ? -WORLD_EDGE : (x > WORLD_EDGE ? WORLD_EDGE : x);
+            z = z < -WORLD_EDGE ? -WORLD_EDGE : (z > WORLD_EDGE ? WORLD_EDGE : z);
+            sc_synchronizePlayerPosition(client_fd, x, y, z, player->yaw * 180 / 127, player->pitch * 90 / 127);
           }
-          player->grounded_y = player->y;
-        } else if (swimming) {
-          player->grounded_y = player->y;
+        }
+        if (packet_id == 0x1E || packet_id == 0x1F) {
+          // The client's yaw keeps growing as the player turns around
+          if (!(yaw > -1.0e9f && yaw < 1.0e9f)) yaw = 0;
+          else if (yaw > 360.0f || yaw < -360.0f) yaw = fmodf(yaw, 360.0f);
+          if (!(pitch >= -90.0f && pitch <= 90.0f)) pitch = pitch > 0 ? 90.0f : (pitch < 0 ? -90.0f : 0);
+        }
+
+        // Where this packet puts the player's feet: a fast fall can reach
+        // shallow water and the ground under it in a single packet, so the
+        // previous position isn't enough. Rotation and flag packets don't
+        // move the player.
+        int feet_x = player->x, feet_y = player->y, feet_z = player->z;
+        if (packet_id == 0x1D || packet_id == 0x1E) {
+          feet_x = (int)x; if (feet_x > x) feet_x --;
+          feet_y = (int)y; if (feet_y > y) feet_y --;
+          feet_z = (int)z; if (feet_z > z) feet_z --;
+          // The exact spot, for eyes of ender (stronghold.c)
+          notePlayerExactPos(player, x, z);
+          // Kept within 0 to 255, like the stored position below
+          if (feet_y < 0) feet_y = 0;
+          if (feet_y > 255) feet_y = 255;
+        }
+        block_t block_feet = getBlockAt(feet_x, feet_y, feet_z);
+        uint8_t swimming = block_feet >= B_water && block_feet < B_water + 8;
+        // Ladders and vines (the climbable tag) reset a fall, like water,
+        // and so do cobwebs (stuck in a block) and lava (vanilla halves the
+        // fall every tick in it)
+        if (block_feet == B_ladder || block_feet == B_vine ||
+            block_feet == B_weeping_vines || block_feet == B_weeping_vines_plant ||
+            block_feet == B_twisting_vines || block_feet == B_twisting_vines_plant ||
+            block_feet == B_cobweb || isLavaId(block_feet)) swimming = true;
+
+        // Exact feet height: from this packet, else the last one that had it
+        float fall_y;
+        if (packet_id == 0x1D || packet_id == 0x1E) fall_y = y < 0 ? 0 : (y > 255 ? 255 : (float)y);
+        else {
+          float ex, ez, emx, emy, emz;
+          getPlayerExactMotion(player, &ex, &fall_y, &ez, &emx, &emy, &emz);
+        }
+        // The highest point of the fall: grounded_y holds its block, and
+        // fall_peak the exact height while it's in that block (code that
+        // moves grounded_y elsewhere, e.g. a teleport, sets only the block)
+        int pslot = player - player_data;
+        float peak = player->grounded_y;
+        if ((int)floorf(fall_peak[pslot]) == player->grounded_y) peak = fall_peak[pslot];
+
+        // Handle fall damage. Like vanilla, a player who's allowed to fly
+        // (!fly) never takes any, and water breaks a fall. An ender pearl's
+        // teleport resets the fall too (throwables.c).
+        if (swimming || playerMayFly(player) || pearlTeleportPending(player, feet_y)) {
+          player->grounded_y = feet_y;
+          fall_peak[pslot] = fall_y;
+        } else if (on_ground) {
+          // Vanilla: ceil((fall distance - 3) * multiplier), from the exact
+          // heights; landing on a hay bale takes a fifth
+          float fall = peak - fall_y - 3.0f;
+          if (getBlockAt(feet_x, (int)floorf(fall_y - 0.2f), feet_z) == B_hay_block) fall *= 0.2f;
+          int16_t damage = fall > 0.001f ? (int16_t)ceilf(fall - 0.001f) : 0;
+          if (damage > 0 && (GAMEMODE == 0 || GAMEMODE == 2)) {
+            hurtEntity(client_fd, -1, D_fall, damage > 255 ? 255 : damage);
+          }
+          player->grounded_y = feet_y;
+          fall_peak[pslot] = fall_y;
+        } else if (fall_y > peak) {
+          // In the air above where the fall is measured from (jumped,
+          // climbed or knocked up): a fall counts from the highest point
+          player->grounded_y = feet_y;
+          fall_peak[pslot] = fall_y;
         }
 
         // Don't continue if all we got were flags
@@ -299,47 +397,44 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
           }
         #endif
 
-        if (should_broadcast) {
+        // Movement is optional while the VM link is backed up: the next move
+        // goes from what the others hold, and the client repeats its
+        // position at least every second. Players still loading in haven't
+        // been shown to anyone yet (handlePlayerJoin).
+        if (should_broadcast && !muxCongested() && !(player->flags & 0x20)) {
           // If the packet had no rotation data, calculate it from player data
           if (packet_id == 0x1D) {
             yaw = player->yaw * 180 / 127;
             pitch = player->pitch * 90 / 127;
           }
-          // Send current position data to all connected players
+          // Send current position data to all connected players, as one
+          // broadcast (sent once on the VM link, see bcastStart)
+          bcastStart();
           for (int i = 0; i < MAX_PLAYERS; i ++) {
             if (player_data[i].client_fd == -1) continue;
             if (player_data[i].flags & 0x20) continue;
             if (player_data[i].client_fd == client_fd) continue;
-            if (packet_id == 0x1F) {
-              sc_updateEntityRotation(player_data[i].client_fd, client_fd, player->yaw, player->pitch);
-            } else {
-              sc_teleportEntity(player_data[i].client_fd, client_fd, x, y, z, yaw, pitch);
-            }
-            sc_setHeadRotation(player_data[i].client_fd, client_fd, player->yaw);
+            // Only those in the same dimension see this player
+            if (player_dimension[i] != player_dimension[player - player_data]) continue;
+            bcastAdd(player_data[i].client_fd);
           }
+          // Relative moves, full syncs now and then (procedures.c)
+          broadcastPlayerMovement(player, packet_id != 0x1F, packet_id != 0x1D, x, y, z, yaw, pitch);
+          bcastEnd();
         }
 
         // Don't continue if all we got was rotation data
         if (packet_id == 0x1F) break;
 
-        // Players send movement packets roughly 20 times per second when
-        // moving, and much less frequently when standing still. We can
-        // use this correlation between actions and packet count to cheaply
-        // simulate hunger with a timer-based system, where the timer ticks
-        // down with each position packet. The timer value itself then
-        // naturally works as a substitute for saturation.
-        if (player->saturation == 0) {
-          if (player->hunger > 0) player->hunger--;
-          player->saturation = 200;
-          sc_setHealth(client_fd, player->health, player->hunger, player->saturation);
-        } else if (player->flags & 0x08) {
-          player->saturation -= 1;
-        }
+        // Sprinting and swimming cost food (src/vanilla.c), and so do
+        // jumps (updatePlayerMotion)
+        vanillaMovement(player, x, z, on_ground, block_feet >= B_water && block_feet < B_water + 8);
 
         // Cast the values to short to get integer position
-        short cx = x, cy = y, cz = z;
-        if (x < 0) cx -= 1;
-        if (z < 0) cz -= 1;
+        short cx = x, cy = y < -1000 ? -1000 : (y > 1000 ? 1000 : y), cz = z;
+        // (rounded down: -3.0 is block -3, -2.5 block -3)
+        if (cx > x) cx -= 1;
+        if (cz > z) cz -= 1;
         // Determine the player's chunk coordinates
         short _x = div_floor(cx, 16), _z = div_floor(cz, 16);
         // Calculate distance between previous and current chunk coordinates
@@ -354,11 +449,22 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         } else if (cy < 0) {
           cy = 0;
           player->grounded_y = 0;
-          sc_synchronizePlayerPosition(client_fd, cx, 0, cz, player->yaw * 180 / 127, player->pitch * 90 / 127);
+          sc_synchronizePlayerPosition(client_fd, x, 0, z, player->yaw * 180 / 127, player->pitch * 90 / 127);
         } else if (cy > 255) {
           cy = 255;
-          sc_synchronizePlayerPosition(client_fd, cx, 255, cz, player->yaw * 180 / 127, player->pitch * 90 / 127);
+          sc_synchronizePlayerPosition(client_fd, x, 255, z, player->yaw * 180 / 127, player->pitch * 90 / 127);
         }
+
+        #ifdef ENABLE_CACTUS_DAMAGE
+        // Which neighboring blocks the hitbox (0.6 wide, 1.8 tall) reaches
+        // into, for cactus damage (handleServerTick)
+        {
+          double fx = x - cx, fy = y - cy, fz = z - cz;
+          hitbox_reach[player - player_data] =
+            (fx > 0.7 + 1e-7) | (fx < 0.3 - 1e-7) << 1 | (fz > 0.7 + 1e-7) << 2 |
+            (fz < 0.3 - 1e-7) << 3 | (fy > 0.2 + 1e-7) << 4;
+        }
+        #endif
 
         // Update position in player data
         player->x = cx;
@@ -382,7 +488,8 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
         // Maybe spawn a mob in the newly loaded chunks: passive mobs, zombies,
         // skeletons and endermen in the Overworld, endermen in the Nether's
         // warped forests (src/mobs.c)
-        spawnMobsInNewChunk(_x, _z, dx, dz, cy);
+        // (not while low on memory, see recover.c)
+        if (!recoverShedding()) spawnMobsInNewChunk(_x, _z, dx, dz, cy);
 
 
 
@@ -391,6 +498,11 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
 
     case 0x29:
       if (state == STATE_PLAY) cs_playerCommand(client_fd);
+      break;
+
+    case 0x15:
+      if (state == STATE_PLAY) cs_playPluginMessage(client_fd, length);
+      else discard_all(client_fd, length, false);
       break;
 
     case 0x2A:
@@ -407,6 +519,10 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
 	
     case 0x3C:
       if (state == STATE_PLAY) cs_swingArm(client_fd);
+      break;
+
+    case 0x27:
+      if (state == STATE_PLAY) cs_playerAbilities(client_fd);
       break;
 
     case 0x28:
@@ -476,6 +592,29 @@ static void restartHeapWindow () {
 }
 #endif
 
+// When each client slot's unfinished packet started arriving (ms, wrapping
+// every 65 s, 0 = none)
+static uint16_t partial_since[MAX_PLAYERS];
+
+// Peeks at the client's queued bytes: 1 if they hold the start of a packet
+// of up to MAX_RECV_BUF_LEN bytes (length prefix included) that hasn't
+// fully arrived yet, otherwise 0 (whole, too big to wait for, or malformed:
+// the normal read handles those).
+static int packetIncomplete (int client_fd) {
+  ssize_t have = peek_recv(client_fd, recv_buffer, MAX_RECV_BUF_LEN);
+  if (have <= 0) return 0;
+  uint32_t length = 0;
+  for (int i = 0; i < 5; i ++) {
+    if (i >= have) return 1; // the length prefix itself is incomplete
+    length |= (uint32_t)(recv_buffer[i] & 0x7F) << (7 * i);
+    if (!(recv_buffer[i] & 0x80)) {
+      uint32_t total = (uint32_t)i + 1 + length;
+      return total <= MAX_RECV_BUF_LEN && (uint32_t)have < total;
+    }
+  }
+  return 0;
+}
+
 int main () {
   #ifdef _WIN32 //initialize windows socket
     WSADATA wsa;
@@ -485,8 +624,21 @@ int main () {
       }
   #endif
 
+  // Automatic recovery (recover.c): the board runs recoverBoot in app_main
+  #ifndef ESP_PLATFORM
+  recoverBoot();
+  #endif
+  recoverGameStart();
+  // After a crash loop: networking only, the world isn't touched
+  if (recoverSafeMode()) recoverSafeLoop();
+
+  // Flash storage first: a world made with /newworld has its own seed
+  if (mountStorage()) exit(EXIT_FAILURE);
+  world_seed_raw = readWorldSeed(world_seed);
+  printf("World seed: %lu\n", (unsigned long)world_seed_raw);
+
   // Hash the seeds to ensure they're random enough
-  world_seed = splitmix64(world_seed);
+  world_seed = splitmix64(world_seed_raw);
   printf("World seed (hashed): ");
   for (int i = 3; i >= 0; i --) printf("%X", (unsigned int)((world_seed >> (8 * i)) & 255));
 
@@ -495,10 +647,7 @@ int main () {
   for (int i = 3; i >= 0; i --) printf("%X", (unsigned int)((rng_seed >> (8 * i)) & 255));
   printf("\n\n");
 
-  // Initialize block changes entries as unallocated
-  for (int i = 0; i < MAX_BLOCK_CHANGES; i ++) {
-    block_changes[i].block = 0xFF;
-  }
+  // Block changes start out empty: no pages (blockstore.c)
 
   // Start the disk/flash serializer (if applicable)
   if (initSerializer()) exit(EXIT_FAILURE);
@@ -575,6 +724,7 @@ int main () {
   size_t heap_min_all = esp_get_minimum_free_heap_size();
   restartHeapWindow();
   #endif
+  recoverLoopStart();
 
   /**
    * Cycles through all connected clients, handling one packet at a time
@@ -586,6 +736,8 @@ int main () {
     flush_send();
     // Check if it's time to yield to the idle task
     task_yield();
+    // Low heap, WiFi outage, link checks (recover.c)
+    recoverPoll();
 
     // Attempt to accept a new connection
     for (int i = 0; i < MAX_PLAYERS; i ++) {
@@ -593,6 +745,7 @@ int main () {
       clients[i] = accept(server_fd, (struct sockaddr *)&client_addr, &addr_len);
       // If the accept was successful, make the client non-blocking too
       if (clients[i] != -1) {
+        partial_since[i] = 0;
         printf("New client, fd: %d\n", clients[i]);
       #ifdef _WIN32
         u_long mode = 1;
@@ -613,7 +766,26 @@ int main () {
       break;
     }
 
-    #ifdef TUNNEL_ENABLED
+    #ifdef TUNNEL_MUX
+    // Players arriving on the multiplexed VM link (see mux.c). They have a
+    // virtual fd instead of a socket. They come from Velocity, which
+    // verified their accounts, so they're trusted.
+    int link_fd = muxPoll();
+    if (link_fd != -1) {
+      int i = 0;
+      while (i < MAX_PLAYERS && clients[i] != -1) i ++;
+      if (i == MAX_PLAYERS) {
+        printf("[MUX] No free client slot, closing %d\n", link_fd);
+        muxClose(link_fd);
+      } else {
+        clients[i] = link_fd;
+        partial_since[i] = 0;
+        printf("New client via VM link, fd: %d\n", link_fd);
+        setTrusted(link_fd, true);
+        client_count ++;
+      }
+    }
+    #elif defined(TUNNEL_ENABLED)
     // Players arriving through the relay tunnel (see tunnel.c). They come
     // from Velocity, which verified their accounts, so they're trusted.
     int relay_fd = tunnelPoll();
@@ -626,6 +798,7 @@ int main () {
       } else {
         // Already non-blocking (set up in tunnel.c)
         clients[i] = relay_fd;
+        partial_since[i] = 0;
         printf("New client via relay, fd: %d\n", relay_fd);
         int nodelay = 1;
         setsockopt(relay_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -663,12 +836,20 @@ int main () {
         // this task's stack that have never been used
         size_t heap_low = heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT);
         if (heap_low < heap_min_all) heap_min_all = heap_low;
-        printf("[STATS] players=%d heap=%u minheap=%u low5s=%u largest=%u tick_max_ms=%lld blocks=%d/%d rssi=%d stack=%u",
+        printf("[STATS] players=%d heap=%u minheap=%u low5s=%u largest=%u tick_max_ms=%lld blocks=%d/%d rssi=%d stack=%u rst=%s",
           client_count, (unsigned)esp_get_free_heap_size(), (unsigned)heap_min_all, (unsigned)heap_low,
           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
           tick_max / 1000, block_changes_count, MAX_BLOCK_CHANGES, rssi,
-          (unsigned)uxTaskGetStackHighWaterMark(NULL));
-        #ifdef TUNNEL_ENABLED
+          (unsigned)uxTaskGetStackHighWaterMark(NULL), resetReasonName());
+        #if defined(TUNNEL_MUX)
+        // link: VM link up; ring/peak: bytes queued for it now / at most
+        // since the previous line; stalls: writes that had to wait for room
+        uint32_t ring, peak, stalls; uint64_t link_bytes, fanout_bytes;
+        muxStats(&ring, &peak, &link_bytes, &fanout_bytes, &stalls);
+        printf(" link=%d ring=%u peak=%u stalls=%u up_kb=%u fanout_kb=%u\n", muxLinkUp(),
+          (unsigned)ring, (unsigned)peak, (unsigned)stalls,
+          (unsigned)(link_bytes / 1024), (unsigned)(fanout_bytes / 1024));
+        #elif defined(TUNNEL_ENABLED)
         printf(" spares=%d\n", tunnelSpareCount());
         #else
         printf(" wg_ok=%lu wg_fail=%lu wg_nomem=%lu\n",
@@ -682,6 +863,10 @@ int main () {
 
     // Handle this individual client
     int client_fd = clients[client_index];
+    // Work in their dimension (the Overworld for clients without a player)
+    PlayerData *context_player;
+    if (!getPlayerData(client_fd, &context_player)) enterPlayerDimension(context_player);
+    else setDimension(DIM_overworld);
 
     // Queued chunk loading (see sendNextChunk): send a chunk whenever this
     // client has no input waiting, and at least every 250 ms regardless,
@@ -691,7 +876,11 @@ int main () {
     if (client_fd != -1 && getClientState(client_fd) == STATE_PLAY) {
       if (getPlayerData(client_fd, &queue_player)) queue_player = NULL;
     }
-    if (queue_player && get_program_time() - last_chunk_time > 250000) {
+    // While the VM link is backed up, no new chunk is started (see mux.c)
+    if (muxCongested()) queue_player = NULL;
+    // Low on memory (recover.c): a chunk a second at most
+    uint8_t shed = recoverShedding();
+    if (queue_player && get_program_time() - last_chunk_time > (shed ? 1000000 : 250000)) {
       if (sendNextChunk(queue_player)) last_chunk_time = get_program_time();
     }
 
@@ -716,7 +905,7 @@ int main () {
     if (recv_count < 2) {
       if (recv_count == 0 || (recv_count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
         disconnectClient(&clients[client_index], 1);
-      } else if (queue_player && sendNextChunk(queue_player)) {
+      } else if (queue_player && !shed && sendNextChunk(queue_player)) {
         last_chunk_time = get_program_time();
       }
       continue;
@@ -728,7 +917,14 @@ int main () {
     if (recv_buffer[0] == 0xBE && recv_buffer[1] == 0xEF && getClientState(client_fd) == STATE_NONE) {
       // Send block changes and player data back to back
       // The client is expected to know (or calculate) the size of these buffers
-      send_all(client_fd, block_changes, sizeof(block_changes));
+      // (all MAX_BLOCK_CHANGES entries, as in the save file)
+      for (int p = 0; p < BLOCK_PAGE_COUNT; p ++) {
+        for (int j = 0; j < blockPageCapacity(p); j ++) {
+          int i = (p << BLOCK_PAGE_SHIFT) + j;
+          BlockChange gap = { 0, 0, 0, B_NONE };
+          send_all(client_fd, i < block_changes_count ? &BC(i) : &gap, sizeof(BlockChange));
+        }
+      }
       send_all(client_fd, player_data, sizeof(player_data));
       // Flush the socket and receive everything left on the wire
       shutdown(client_fd, SHUT_WR);
@@ -741,15 +937,23 @@ int main () {
     if (recv_buffer[0] == 0xFE && recv_buffer[1] == 0xED && getClientState(client_fd) == STATE_NONE) {
       // Consume 0xFEED bytes (previous read was just a peek)
       recv_all(client_fd, recv_buffer, 2, false);
-      // Write full buffers straight into memory
-      recv_all(client_fd, block_changes, sizeof(block_changes), false);
-      recv_all(client_fd, player_data, sizeof(player_data), false);
-      // Recover block_changes_count
-      for (int i = 0; i < MAX_BLOCK_CHANGES; i ++) {
-        if (block_changes[i].block == 0xFF) continue;
-        if (block_changes[i].block == B_chest) i += 14;
-        if (i >= block_changes_count) block_changes_count = i + 1;
+      // Write full buffers straight into memory (open chests point
+      // into the block changes being replaced)
+      for (int i = 0; i < MAX_PLAYERS; i ++) {
+        if (!(player_data[i].flags & 0x80)) continue;
+        memset(player_data[i].craft_items, 0, sizeof(player_data[i].craft_items));
+        player_data[i].flags &= ~0x80;
       }
+      clearBlockChanges();
+      for (int i = 0; i < MAX_BLOCK_CHANGES; i ++) {
+        BlockChange entry;
+        recv_all(client_fd, &entry, sizeof(entry), false);
+        if (entry.block == B_NONE) continue;
+        BlockChange *slot = blockChangeSlot(i);
+        if (slot) *slot = entry;
+      }
+      recv_all(client_fd, player_data, sizeof(player_data), false);
+      finishLoadingBlockChanges();
       // Update data on disk
       writeBlockChangesToDisk(0, block_changes_count);
       writePlayerDataToDisk();
@@ -759,9 +963,34 @@ int main () {
     }
     #endif
 
+    // Small packets are handled only once all of their bytes are here.
+    // Reading one that's still arriving would wait inside recv_all for the
+    // rest, stalling everyone (a client trickling bytes held the server up
+    // to 15 s per read). Bigger packets still stream in with recv_all's
+    // bounded wait. A packet that stays incomplete for NETWORK_TIMEOUT_TIME
+    // drops its client, as recv_all would have. (Link players: mux.c
+    // already holds packets back until they're whole.)
+    if (!(recv_buffer[0] == 0xFE && getClientState(client_fd) == STATE_NONE)) { // legacy ping
+      int incomplete = packetIncomplete(client_fd);
+      if (incomplete) {
+        uint16_t now_ms = (uint16_t)(get_program_time() / 1000) | 1;
+        if (partial_since[client_index] == 0) partial_since[client_index] = now_ms;
+        else if ((uint16_t)(now_ms - partial_since[client_index]) > NETWORK_TIMEOUT_TIME / 1000) {
+          partial_since[client_index] = 0;
+          disconnectClient(&clients[client_index], -1);
+          continue;
+        }
+        if (queue_player && sendNextChunk(queue_player)) last_chunk_time = get_program_time();
+        continue;
+      }
+      partial_since[client_index] = 0;
+    }
+
     // Read packet length
     int length = readVarInt(client_fd);
-    if (length == VARNUM_ERROR) {
+    // A packet is at least its ID, and at most 2 MiB (vanilla's limit). A
+    // bad length would otherwise wait on, or skip, the whole connection.
+    if (length == VARNUM_ERROR || length < 1 || length > 2097151) {
       disconnectClient(&clients[client_index], 2);
       continue;
     }
@@ -777,7 +1006,7 @@ int main () {
     }
     // Read packet ID
     int packet_id = readVarInt(client_fd);
-    if (packet_id == VARNUM_ERROR) {
+    if (packet_id == VARNUM_ERROR || length < sizeVarInt(packet_id)) {
       disconnectClient(&clients[client_index], 3);
       continue;
     }
@@ -788,8 +1017,23 @@ int main () {
       disconnectClient(&clients[client_index], 5);
       continue;
     }
-    // Handle packet data
+    // Handle packet data, reading no further than its end (see recv_limit).
+    // A login may have just given the client a player (and its dimension).
+    if (!getPlayerData(client_fd, &context_player)) enterPlayerDimension(context_player);
+    recv_overread = false;
+    recv_limit = total_bytes_received + (length - sizeVarInt(packet_id));
+    #ifdef ESP_PLATFORM
+    int64_t pk_start = get_program_time();
+    #endif
     handlePacket(client_fd, length - sizeVarInt(packet_id), packet_id, state);
+    #ifdef ESP_PLATFORM
+    { int64_t pk_ms = (get_program_time() - pk_start) / 1000;
+      if (pk_ms >= 100) printf("[SLOW] packet 0x%02x state %d took %lld ms\n", packet_id, state, (long long)pk_ms); }
+    #endif
+    recv_limit = UINT64_MAX;
+    #ifdef DEV_LOG_LENGTH_DISCREPANCY
+    if (recv_overread) printf("WARNING: Packet 0x%02X parsed incorrectly! (read past its end)\n\n", packet_id);
+    #endif
     if (recv_count == 0 || (recv_count == -1 && errno != EAGAIN && errno != EWOULDBLOCK)) {
       disconnectClient(&clients[client_index], 4);
       continue;
@@ -858,8 +1102,12 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
   if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
     esp_wifi_connect();
   } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-    esp_wifi_connect();
+    // Reconnects with backoff (recover.c), not in a tight loop; the game
+    // keeps running and the VM link resumes once WiFi is back
+    wifi_event_sta_disconnected_t *info = event_data;
+    recoverWifiLost(info ? info->reason : 0);
   } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+    recoverWifiUp();
     printf("Got IP, starting server...\n\n");
     #if defined(WG_ENDPOINT) && !defined(TUNNEL_ENABLED)
       static int wg_started = false;
@@ -911,8 +1159,29 @@ void wifi_init () {
   esp_wifi_start();
 }
 
+// Why the board last restarted, for [BOOT], [STATS] and /stats: tells a
+// crash (panic, watchdog, brownout) from a flash or a power-on
+const char *resetReasonName (void) {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "poweron";
+    case ESP_RST_EXT: return "external";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT: return "WDT";
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "sdio";
+    default: return "unknown";
+  }
+}
+
 void app_main () {
+  printf("[BOOT] reset reason: %s\n", resetReasonName());
   esp_timer_early_init();
+  // Crash-loop count, watchdog, WiFi reconnect timer (recover.c)
+  recoverBoot();
   wifi_init();
 }
 

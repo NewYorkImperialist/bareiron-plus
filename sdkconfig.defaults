@@ -4,8 +4,21 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 # when heap is scarcest; 16 KB there caused an idle task stack assert loop.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
 CONFIG_ESP_NETIF_BRIDGE_EN=y
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=14400
-CONFIG_LWIP_TCP_WND_DEFAULT=11520
+# Per-connection send and receive buffers, held in heap while unsent/unread.
+# 14400 + 11520 per player let 3-4 players exhaust the ~80 KB of free heap
+# when one player's uplink stalled (the game loop waits on that player while
+# everyone else's input piles up). Chunks come from the VM terrain proxy now,
+# so the board sends little and a 4 MSS receive window is plenty.
+# The send buffer is 6 MSS (8640): lwIP has no SACK, and with only 4
+# segments in flight a lost one rarely gets the 3 duplicate ACKs for a fast
+# retransmit, so it waited for a timeout instead. The extra ~3 KB is heap
+# only while that much is unacknowledged.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=8640
+CONFIG_LWIP_TCP_WND_DEFAULT=5760
+# TCP timer tick 250 -> 100 ms. lwIP's integer RTT smoothing never lets the
+# RTO fall below ~3 double-ticks: 1.5 s at 250 ms, 0.6 s at 100 ms. A
+# segment lost 3 times in a row cost 1.5+3+6 = 10.5 s; now 0.6+1.2+2.4.
+CONFIG_LWIP_TCP_TMR_INTERVAL=100
 # Velocity forwards each client packet as its own small TCP segment. With the
 # default mailbox of 6 the socket fills while chunks are sending, lwIP refuses
 # data, and the relay backs off for seconds-to-minutes (laggy digs/movement).
@@ -25,5 +38,30 @@ CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 # buffer; during chunk bursts plus a dimension switch (flash file work) free
 # heap fell to ~9 KB. 16 each raised the low point by ~30 KB in testing with
 # no loss of throughput (a full TX queue now pushes back on TCP instead).
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+# TX is 32 again: with 16 the driver refused 9.5% of frames in bursts
+# (esp_wifi_internal_tx -> ESP_ERR_NO_MEM, every buffer queued), and each
+# burst lined up with a multi-second TCP stall. Chunks come from the VM
+# proxy now, so the board's TX bursts are small; a dynamic TX buffer is
+# heap only while its frame waits for the air.
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+# Lets a stalled player's socket be reset on disconnect, freeing its unsent
+# data at once instead of holding it in heap through TCP retries.
+CONFIG_LWIP_SO_LINGER=y
+# Copy received frames out of the WiFi driver's 16 RX buffers into lwIP
+# pbufs. Without it, input nobody has read yet (other players' movement
+# while the loop waits on one stalled send) pins all 16 buffers, incoming
+# frames are dropped, including the ACKs that send is waiting for, and a
+# short hiccup turns into the 25 s freeze. RX heap stays bounded by the
+# 5760-byte TCP windows.
+CONFIG_LWIP_L2_TO_L3_COPY=y
+# WiFi static RX buffers (default 10, ~1.6 KB each, held from boot). The board
+# mostly sends: what it receives is TCP ACKs and the relay's credit-limited
+# player input (at most 4 KB in flight, see mux.c), copied out of the driver
+# at once (LWIP_L2_TO_L3_COPY). 8 still holds a whole 6-frame AMPDU burst
+# (RX_BA_WIN, which IDF recommends keeping <= this) plus 2 spare. Saves 3.2 KB.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+# Nothing uses IPv6: the relay link is an IPv4 literal (inet_addr in mux.c),
+# and the LAN listening socket is AF_INET. Saves ~1.4 KB of static lwIP tables
+# (ND6 caches, IPv6 multicast memberships) and the IPv6 link-local/MLD state.
+# CONFIG_LWIP_IPV6 is not set

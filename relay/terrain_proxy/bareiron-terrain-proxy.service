@@ -1,0 +1,51 @@
+# bareiron VM terrain proxy: between Velocity and the relay's backend port.
+# Generates the players' chunks on the VM with the board's own terrain code
+# (see the docstring at the top of proxy.py).
+#
+#   client -> relay :25565 -> Velocity :25577 -> proxy :25567 -> relay :25566 -> ESP32
+#
+# Install: /etc/systemd/system/bareiron-terrain-proxy.service (install.sh does it)
+# Needs:   /opt/bareiron-terrain-proxy/{proxy.py,libbareiron_terrain.so}
+# Use:     velocity.toml [servers] esp32 = "127.0.0.1:25567"
+# Undo:    esp32 = "127.0.0.1:25566" again and restart Velocity.
+# Skins:   velocity.toml player-info-forwarding-mode = "LEGACY": this proxy strips
+#          the forwarding data and adds the textures to the board's tab list
+#          packets. LEGACY needs this proxy in front of the board: set "NONE"
+#          again before removing the proxy or going back to an older proxy.py.
+# Logs:    journalctl -u bareiron-terrain-proxy -f
+
+[Unit]
+Description=bareiron VM terrain proxy (Velocity <-> relay)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/bin/python3 -I /opt/bareiron-terrain-proxy/proxy.py
+# Optional overrides, one per line: TP_LISTEN, TP_BACKEND, TP_VIEW_DISTANCE,
+# TP_LIB, TP_LOG_LEVEL, TP_WORKERS (chunk worker processes, default 2; 0 = none),
+# TP_WORKER_NICE (default 10), TP_CACHE_MB (shared chunk cache, default 96) (see proxy.py --help)
+EnvironmentFile=-/etc/bareiron-terrain-proxy.env
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+LimitNOFILE=65536
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

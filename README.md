@@ -1,3 +1,42 @@
+# bareiron+
+
+A fork of [p2r3/bareiron](https://github.com/p2r3/bareiron) that aims to make a full vanilla speedrun possible on an ESP32: the Overworld, Nether and End, the structures you need, and the dragon fight, with the board still running the game.
+
+The rest of this file is the upstream README, which still applies to the PC build and the basic ESP32 build.
+
+## What's added
+
+- **Dimensions:** vanilla Nether terrain (blended noise, biomes, warped forest), bastions and fortresses rebuilt piece for piece from 1.21.8, the End with crystals and the dragon fight, and working portals.
+- **Overworld structures from the vanilla 1.21.8 templates:** villages, desert and jungle temples, ruined portals, shipwrecks, buried treasure, mineshafts, strongholds and dungeons.
+- **Loot:** vanilla loot tables, boosted by default (`LOOT_BOOST`, `LOOT_ROLLS` in `src/worldstruct.c`) and biased toward variety.
+- **Mobs:** zombies, skeletons, spiders, endermen, blazes, piglins (with the vanilla barter table), iron golems, villagers with novice trades, and projectiles.
+- **Survival details:** bows, ender pearls, eyes of ender, potions, furnace smelt and fuel times, hunger, beds and respawn points, falling sand and gravel, fire, buckets and fluids, explosions, common advancements, and death drops (`KEEP_INVENTORY`).
+- **Memory:** paged block storage and 2-byte block IDs, so all of this fits in the ESP32's RAM.
+
+Not included, on purpose: XP, weather and tool durability.
+
+## Hosting it from home (ESP32 + a small VM)
+
+A board behind a home router can't accept connections, so it dials out to a public VM instead:
+
+```
+player -> VM :25565 relay -> Velocity :25577 -> terrain proxy :25567 -> relay :25566 -> ESP32 (outbound link)
+```
+
+- **`relay/tunnel.py`**: runs on the VM. The board keeps one multiplexed TCP link open to it, which survives short WiFi dropouts. Players and the board share port 25565. Its docstring covers the protocol and options; install it as a service with `relay/bareiron-relay.service`. (`relay/setup-relay.sh` sets up the older WireGuard tunnel instead.)
+- **Velocity**: handles logins and skins. Turn on `haproxy-protocol` and point its backend server at the terrain proxy.
+- **`relay/terrain_proxy/`**: builds the board's own terrain code as a library on the VM and sends players the chunks itself, so the board never has to upload terrain. `make_bundle.sh` packages it; `install.sh` installs it on the VM. **Deploy the proxy and the firmware together:** if the proxy was built from different sources, it detects the mismatch and leaves the chunks to the (much slower) board.
+
+### Building for the ESP32
+
+1. Dump the vanilla registries into `notchian/` (see **Compilation** below), then run `node build_registries.js`.
+2. Copy `include/secrets.example.h` to `include/secrets.h` and fill in your WiFi details, the relay's IP and a shared tunnel secret (`openssl rand -hex 32`; the relay reads the same value from `/etc/bareiron-tunnel/secret`).
+3. Build and flash with PlatformIO, ESP-IDF framework: `pio run -e esp32dev -t upload`.
+
+The PC build works the same way (`./build.sh`). It also needs `include/secrets.h`; the ESP32-only values can stay as placeholders.
+
+---
+
 # bareiron
 Minimalist Minecraft server for memory-restrictive embedded systems.
 
@@ -37,7 +76,7 @@ Here's a summary of some of the more important yet less trivial options for thos
 - If you find frequent repeated chunk generation to choke the server, increasing `VISITED_HISTORY` might help. There isn't _that_ much of a memory footprint for this - increasing it to `64` for example would only take up 240 extra bytes per allocated player.
 
 ## Non-volatile storage (optional)
-This section applies to those who target ESP variants and wish to persist world data after a shutdown. *This is not necessary on PC platforms*, as world and player data is written to `world.bin` by default.
+This section applies to those who target ESP variants and wish to persist world data after a shutdown. *This is not necessary on PC platforms*, as world and player data is written to `world16.bin` by default.
 
 The simplest way to accomplish this is to set up LittleFS in PlatformIO and comment out the `#ifndef` surrounding `SYNC_WORLD_TO_DISK` in `globals.h`. Since flash writes are typically slow and blocking, you'll likely want to uncomment `DISK_SYNC_BLOCKS_ON_INTERVAL`. Depending on the flash size of your board, you may also have to decrease `MAX_BLOCK_CHANGES`, so that the world data fits in your LittleFS partition.
 

@@ -25,6 +25,8 @@
     if (time_now - last_yield < TASK_YIELD_INTERVAL) return;
     vTaskDelay(TASK_YIELD_TICKS);
     last_yield = time_now;
+    // Bounded waits (sends, the VM link) call this too: progress as well
+    recoverFeed();
   }
 #endif
 
@@ -32,23 +34,24 @@ ssize_t recv_count;
 uint8_t recv_buffer[MAX_RECV_BUF_LEN] = {0};
 
 uint32_t world_seed = INITIAL_WORLD_SEED;
+// The seed as chosen (INITIAL_WORLD_SEED or /newworld's), before hashing
+uint32_t world_seed_raw = INITIAL_WORLD_SEED;
 uint32_t rng_seed = INITIAL_RNG_SEED;
 
 uint16_t world_time = 0;
 uint32_t server_ticks = 0;
 
-char motd[] = { "A bareiron server" };
+char motd[] = { "A Minecraft Server" }; // vanilla's default motd
 uint8_t motd_len = sizeof(motd) - 1;
 
 #ifdef SEND_BRAND
-  char brand[] = { "bareiron" };
+  char brand[] = { "vanilla" };
   uint8_t brand_len = sizeof(brand) - 1;
 #endif
 
 uint16_t client_count;
 
-BlockChange block_changes[MAX_BLOCK_CHANGES];
-int block_changes_count = 0;
+// The block changes themselves are in blockstore.c
 
 PlayerData player_data[MAX_PLAYERS];
 int player_data_count = 0;

@@ -7,13 +7,25 @@
 #include "tools.h"
 #include "tunnel.h"
 
-#ifdef TUNNEL_ENABLED
+// Legacy per-player spares; the multiplexed link (mux.c) replaces them
+#if defined(TUNNEL_ENABLED) && !defined(TUNNEL_MUX)
 
 #include <sys/select.h>
-#include "lwip/sockets.h"
-#include "lwip/netdb.h"
-#include "esp_random.h"
-#include "mbedtls/md.h"
+#ifdef ESP_PLATFORM
+  #include "lwip/sockets.h"
+  #include "lwip/netdb.h"
+  #include "esp_random.h"
+  #include "mbedtls/md.h"
+#else
+  // PC test build (see tunnel.h)
+  #include <sys/socket.h>
+  #include <netinet/in.h>
+  #include <netinet/tcp.h>
+  #include <arpa/inet.h>
+  #include <unistd.h>
+  #include "pc_crypto.h"
+  #define esp_fill_random pcRandom
+#endif
 
 /*
  * Reverse tunnel to the relay on the public VM.
@@ -32,13 +44,17 @@
  * HMAC is HMAC-SHA256, keyed with the 64 ASCII characters of TUNNEL_SECRET
  * (not hex-decoded). Connecting plus the handshake must finish within 10 s.
  * After that, each side sends a 0x00 keepalive whenever it has sent nothing
- * on the spare for 20 s, and drops a spare it has heard nothing on for 60 s.
+ * on the spare for 8 s, and drops a spare it has heard nothing on for 25 s
+ * (the relay sends its keepalive after 20 s at most, 8 s since 2026-11-27).
+ * A spare whose relay end vanished without a reset (relay restarted, reset
+ * lost) is noticed within 25 s instead of 60, so the board reconnects
+ * before players waiting at the relay give up.
  */
 
 #define TUNNEL_SPARES 2
 #define TUNNEL_SETUP_TIMEOUT 10000000   // connect + handshake, in microseconds
-#define TUNNEL_KEEPALIVE_TIME 20000000  // send a 0x00 after this long without sending
-#define TUNNEL_IDLE_TIMEOUT 60000000    // drop a spare that has been silent this long
+#define TUNNEL_KEEPALIVE_TIME 8000000   // send a 0x00 after this long without sending
+#define TUNNEL_IDLE_TIMEOUT 25000000    // drop a spare that has been silent this long
 #define TUNNEL_BACKOFF_MIN 1000000
 #define TUNNEL_BACKOFF_MAX 30000000
 // The main loop spins very fast. Checking the sockets every millisecond
@@ -162,9 +178,13 @@ static int tunnelMac (const char *label, const uint8_t *a, const uint8_t *b, uin
   memcpy(msg, label, label_len);
   memcpy(msg + label_len, a, 16);
   memcpy(msg + label_len + 16, b, 16);
+  #ifndef ESP_PLATFORM
+  return pcHmacSha256(TUNNEL_SECRET, sizeof(TUNNEL_SECRET) - 1, msg, label_len + 32, out);
+  #else
   return mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
     (const uint8_t *)TUNNEL_SECRET, sizeof(TUNNEL_SECRET) - 1,
     msg, label_len + 32, out);
+  #endif
 }
 
 // Collects the relay's reply. If it proves the relay knows the secret,

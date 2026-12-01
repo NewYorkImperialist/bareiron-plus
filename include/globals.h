@@ -4,18 +4,23 @@
 #include <stdint.h>
 #include <unistd.h>
 
+// Shows the task watchdog that the game loop is making progress (recover.c)
+void recoverFeed (void);
+
 #ifdef ESP_PLATFORM
   void task_yield ();
 
   // WireGuard tunnel to a public relay, so players can join from the
   // internet without port forwarding. Comment out WG_ENDPOINT to disable.
 #else
-  #define task_yield();
+  #define task_yield() recoverFeed()
 #endif
 
 // WiFi, WireGuard keys and the owner password live in secrets.h (not in git).
 // Copy include/secrets.example.h to include/secrets.h and fill it in.
 #include "secrets.h"
+// block_t, B_NONE
+#include "registries.h"
 
 #define true 1
 #define false 0
@@ -48,7 +53,19 @@
 // If true, players keep their items when they die. Otherwise everything
 // they carry vanishes (there are no dropped items). Owners can toggle it
 // with !keepinv (until the next restart).
-#define KEEP_INVENTORY false
+#define KEEP_INVENTORY true
+
+// If true, tools and flint and steel break at random, on average after as
+// many uses as their vanilla durability. Owners can toggle it with
+// !toolbreak (until the next restart).
+#define TOOLS_BREAK false
+
+// VM terrain proxy (relay/terrain_proxy): on Velocity connections the board
+// offers its seed, dimension and block changes (bareiron:sync), and a proxy
+// that answers generates and sends the chunks instead of the board. Without
+// a proxy nothing changes. Owners can toggle it with !vmterrain (for later
+// joins and dimension changes; until the next restart).
+#define TERRAIN_PROXY true
 
 // Knockback from a melee hit, in blocks per vanilla tick (50 ms): sideways
 // away from the attacker, and upward if on the ground (vanilla: 0.4, 0.36)
@@ -58,16 +75,24 @@
 // How long a shield has to be raised before it blocks (vanilla: 0.25 s)
 #define SHIELD_DELAY_SECONDS 0.25f
 
-// Dimensions (Overworld, Nether, End), see src/dimension.c. Only one is
-// loaded at a time: when the group changes dimension, everyone online is
-// taken along, and each dimension keeps its block changes on flash.
+// Dimensions (Overworld, Nether, End), see src/dimension.c. Each player is
+// in a dimension of their own; every dimension someone is in is loaded at
+// once (its block changes in memory), and each keeps its block changes on
+// flash. The Nether and the End are unloaded again once nobody has been in
+// them for DIMENSION_UNLOAD_SECONDS.
+#define DIMENSION_COUNT 3
+#define DIMENSION_UNLOAD_SECONDS 30
 // If true, players who die in the Nether or the End respawn there, where
-// the group arrived. If false, such a death takes everyone back to the
-// Overworld (the one who died to world spawn).
+// someone last arrived. If false (vanilla), they respawn in the Overworld,
+// at their bed or world spawn.
 #define RESPAWN_IN_CURRENT_DIMENSION 1
 
 // Overworld distances are this many times longer than Nether ones (vanilla: 8)
 #define NETHER_SCALE 8
+
+// How far from 0,0 players can go on x and z. Positions and block changes
+// are stored as shorts, so past about 32000 they would wrap around.
+#define WORLD_EDGE 30000
 
 // Where players arrive in the End: on a 5x5 obsidian platform whose top is
 // at END_SPAWN_Y - 1 (vanilla: 100, 49, 0)
@@ -78,9 +103,9 @@
 // Max render distance, determines how many chunks to send
 // Minecraft usernames allowed to use owner commands (!help in chat), comma-separated
 // Only these Minecraft usernames may join, comma-separated. Comment out to allow anyone.
-#define WHITELIST "NewYorkImperial"
+#define WHITELIST "NewYorkImperial,63GB,thirstygamer1,66GB"
 
-#define OWNER_NAMES "NewYorkImperial"
+#define OWNER_NAMES "NewYorkImperial,63GB"
 // bareiron has no account verification, so anyone can join with any name.
 // Owners must also type "!op <password>" once per session.
 
@@ -104,6 +129,18 @@
 // Used in generating terrain and biomes
 #define INITIAL_WORLD_SEED 0xA103DE6C
 
+// /newworld without a seed only takes a seed whose Nether has warped forest
+// (endermen, the reliable pearl source) near the spawn portal: at least
+// WARPED_CHECK_MIN points of a WARPED_CHECK_STEP-block grid within
+// WARPED_CHECK_RADIUS blocks of Nether 0, 0 (about 1,000 square blocks of
+// it, the nearest edge at most ~30 s away). About 1 seed in 3 passes; after
+// WARPED_CHECK_TRIES failures the first seed is used anyway. The world
+// generator is unchanged; this only picks among its seeds.
+#define WARPED_CHECK_RADIUS 128
+#define WARPED_CHECK_STEP 16
+#define WARPED_CHECK_MIN 4
+#define WARPED_CHECK_TRIES 32
+
 // Initial general RNG seed, will be hashed on startup
 // Used in random game events like item drops and mob behavior
 #define INITIAL_RNG_SEED 0xE2B9419
@@ -117,6 +154,9 @@
 
 // Cave generation Y level
 #define CAVE_BASE_DEPTH 24
+// Caves whose floor is at or below this Y have lava in their bottom two
+// layers (src/worldgen.c)
+#define CAVE_LAVA_LEVEL 18
 
 // Size of every major biome in multiples of CHUNK_SIZE
 // For best performance, should also be a power of 2
@@ -130,8 +170,10 @@
 // Must be at least 1, otherwise chunks will be sent on each position update
 #define VISITED_HISTORY 4
 
-// How many player-made block changes to allow
-// Determines the fixed amount of memory allocated to blocks
+// How many player-made block changes to allow (per dimension)
+// Memory is taken in pages of 256 as they get used (blockstore.h), so this
+// only sets the limit and the size of the save files (7 bytes per entry).
+// Changing it changes the save format.
 #define MAX_BLOCK_CHANGES 20000
 
 // If defined, writes and reads world data to/from disk (or flash).
@@ -150,7 +192,10 @@
 // applies only to player data. Block changes are written as soon as they
 // are made, but in much smaller portions. Set DISK_SYNC_BLOCKS_ON_INTERVAL
 // to make this apply to block changes as well.
-#define DISK_SYNC_INTERVAL 15000000
+// 60 s: each save stalls the board ~100 ms (a flash sector erase), and
+// vanilla autosaves only every 5 minutes. Dimension switches and portals
+// save immediately anyway.
+#define DISK_SYNC_INTERVAL 60000000
 
 // Whether to sync block changes to disk on an interval, instead of syncing
 // on each change. On systems with fast random disk access, this shouldn't
@@ -233,6 +278,7 @@ extern ssize_t recv_count;
 extern uint8_t recv_buffer[MAX_RECV_BUF_LEN];
 
 extern uint32_t world_seed;
+extern uint32_t world_seed_raw;
 extern uint32_t rng_seed;
 
 extern uint16_t world_time;
@@ -248,14 +294,20 @@ extern uint8_t motd_len;
 
 extern uint16_t client_count;
 
+#pragma pack(push, 1)
+
+// A player-made block change (blockstore.h). Packed to 7 bytes: the ESP32
+// can't load a 16-bit value from an odd address, but GCC reads the fields
+// of a packed struct a byte at a time, so access them only through the
+// struct (never through a pointer to a field). block is B_NONE in an empty
+// entry. A chest's 14 item entries hold two slots each in their first 6
+// bytes instead (chestSlot in blockstore.h).
 typedef struct {
   short x;
   short z;
   uint8_t y;
-  uint8_t block;
+  block_t block;
 } BlockChange;
-
-#pragma pack(push, 1)
 
 typedef struct {
   uint8_t uuid[16];
@@ -325,12 +377,22 @@ typedef struct {
   union EntityDataValue value;
 } EntityData;
 
-extern BlockChange block_changes[MAX_BLOCK_CHANGES];
-extern int block_changes_count;
+// Block changes are BC(i), kept in heap pages per dimension (blockstore.h);
+// block_changes_count is one past the last entry in use in current_dimension.
 
 extern PlayerData player_data[MAX_PLAYERS];
 extern int player_data_count;
 
 extern MobData mob_data[MAX_MOBS];
+
+// The dimension being worked on (src/dimension.c): the one whose block
+// changes getBlockAt and makeBlockChange see, whose terrain is generated,
+// and whose players get block, entity and sound packets. Set with
+// setDimension before acting for a player, a mob or a dimension.
+extern uint8_t current_dimension;
+// The dimension each player (by player_data slot) is in
+extern uint8_t player_dimension[MAX_PLAYERS];
+// The dimension each mob (by mob_data slot) is in
+extern uint8_t mob_dimension[MAX_MOBS];
 
 #endif

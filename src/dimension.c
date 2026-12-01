@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "globals.h"
+#include "drops.h"
 #include "tools.h"
 #include "registries.h"
 #include "worldgen.h"
@@ -11,28 +12,95 @@
 #include "packets.h"
 #include "serialize.h"
 #include "dimension.h"
+#include "blockstore.h"
 
 /*
  * Dimensions: the Overworld, the Nether and the End.
  *
- * Only one dimension is loaded at a time: block_changes (120 KB) is the only
- * copy in memory, and there's no room for three. So the group always plays
- * in the same dimension, and when it changes dimension (switchDimension),
- * everyone online is taken along:
- *  - the dimension being left has its journal committed to flash, then
- *    block_changes is cleared and the new dimension's changes are loaded
- *    (serialize.c: each dimension has its own file and journal);
- *  - every player in the play state gets a Respawn into the new dimension,
- *    is placed at the arrival point (spread out a little) and gets their
- *    inventory, health, time and chunks again;
- *  - mobs are cleared (they only spawn in the Overworld for now).
- * Players who are offline or still logging in are moved to the arrival
- * point as well, so they join the group when they come in. dim.bin keeps the
- * current dimension and the arrival points across reboots.
+ * Every player is in a dimension of their own (player_dimension), like
+ * vanilla. Each dimension has its own block change store (blockstore.c)
+ * and journal (serialize.c), so any of them can be loaded at the same
+ * time; a store only holds the heap pages its dimension uses, plus a page
+ * index in static memory. The Overworld is always loaded; the Nether and
+ * the End are loaded when someone goes there (or joins there) and unloaded
+ * once nobody has been in them for DIMENSION_UNLOAD_SECONDS, so nobody ever
+ * has to be moved to make room. Mobs (mob_dimension), drops, projectiles,
+ * fluids and falling blocks know their dimension.
+ *
+ * current_dimension is the dimension being worked on: getBlockAt,
+ * makeBlockChange, terrain, mobs and broadcasts of block, entity and sound
+ * packets all go by it. setDimension switches it (and the block store):
+ * the main loop sets it to a client's dimension before handling their
+ * packets, the server tick to each player's while ticking them and to each
+ * loaded dimension while ticking its mobs, fluids and so on.
+ *
+ * switchDimension takes one player to another dimension; nobody else
+ * moves. dim.bin keeps every player's dimension and the arrival points
+ * across reboots (serialize.c).
  */
 
 uint8_t current_dimension = DIM_overworld;
+uint8_t player_dimension[MAX_PLAYERS];
+uint8_t mob_dimension[MAX_MOBS];
 DimensionAnchor dimension_anchor[DIMENSION_COUNT];
+// Seconds a loaded dimension has had nobody in it (see tickDimensions)
+static uint8_t empty_seconds[DIMENSION_COUNT];
+
+void setDimension (uint8_t dimension) {
+  if (dimension >= DIMENSION_COUNT) dimension = DIM_overworld;
+  current_dimension = dimension;
+  block_store = &block_stores[dimension];
+  if (block_store->loaded) return;
+  // Not loaded yet: its saved block changes come into memory now
+  printf("Loading dimension %d\n", dimension);
+  clearBlockChanges();
+  block_store->loaded = true;
+  loadDimensionBlocks();
+  empty_seconds[dimension] = 0;
+}
+
+void enterPlayerDimension (PlayerData *player) {
+  setDimension(player_dimension[player - player_data]);
+}
+
+uint8_t isDimensionLoaded (uint8_t dimension) {
+  return dimension < DIMENSION_COUNT && block_stores[dimension].loaded;
+}
+
+// Whether a player is online (or logging in) in this dimension
+static uint8_t anyoneIn (uint8_t dimension) {
+  for (int i = 0; i < MAX_PLAYERS; i ++) {
+    if (player_data[i].client_fd != -1 && player_dimension[i] == dimension) return true;
+  }
+  return false;
+}
+
+// Saves an empty dimension's block changes and frees them, with whatever
+// moves there (mobs, projectiles, primed TNT, falling blocks, fluid). Drops
+// and fires wait in their slots for the next time it's loaded.
+static void unloadDimension (uint8_t dimension) {
+  #ifdef SYNC_WORLD_TO_DISK
+  uint8_t was = current_dimension;
+  setDimension(dimension);
+  printf("Unloading dimension %d (nobody there)\n", dimension);
+  removeDimensionEntities();
+  saveDimensionBlocks();
+  clearBlockChanges();
+  block_store->loaded = false;
+  setDimension(was == dimension ? DIM_overworld : was);
+  #else
+  (void)dimension;
+  #endif
+}
+
+void tickDimensions () {
+  if (server_ticks % (uint32_t)TICKS_PER_SECOND != 0) return;
+  for (uint8_t d = 0; d < DIMENSION_COUNT; d ++) {
+    if (d == DIM_overworld || !block_stores[d].loaded) continue;
+    if (anyoneIn(d)) { empty_seconds[d] = 0; continue; }
+    if (++ empty_seconds[d] >= DIMENSION_UNLOAD_SECONDS) unloadDimension(d);
+  }
+}
 
 // How far around the target spot to look for somewhere to stand in the Nether
 #define NETHER_SEARCH_RADIUS 8
@@ -66,8 +134,11 @@ void getDimensionSpawn (short *x, uint8_t *y, short *z) {
     int stand_y = findNetherStandY(0, 0);
     *x = 0; *y = stand_y < 0 ? NETHER_POCKET_Y : stand_y; *z = 0;
   } else {
-    // World spawn, as it's always been
-    *x = 8; *y = getHeightAt(8, 8) + 1; *z = 8;
+    // World spawn, as it's always been, but on top of anything built (or
+    // grown) there: respawning inside blocks would leave a player stuck
+    int h = getHeightAt(8, 8) + 1;
+    while (h < 254 && !(isPassableSpawnBlock(getBlockAt(8, h, 8)) && isPassableSpawnBlock(getBlockAt(8, h + 1, 8)))) h ++;
+    *x = 8; *y = h; *z = 8;
   }
 }
 
@@ -108,10 +179,10 @@ void getDefaultArrival (uint8_t target, int x, int y, int z, int *out_x, int *ou
 // fire), and something solid to stand on
 static uint8_t canStandAt (int x, int y, int z) {
   if (y < 1 || y > 254) return false;
-  uint8_t below = getBlockAt(x, y - 1, z);
+  block_t below = getBlockAt(x, y - 1, z);
   if (isPassableBlock(below) || below == B_fire || below == B_soul_fire) return false;
   for (int i = 0; i < 2; i ++) {
-    uint8_t block = getBlockAt(x, y + i, z);
+    block_t block = getBlockAt(x, y + i, z);
     if (!isPassableSpawnBlock(block) || block == B_fire || block == B_soul_fire) return false;
   }
   return true;
@@ -172,7 +243,7 @@ __attribute__((noinline)) static void restoreEndPlatform () {
     for (int j = -2; j <= 2; j ++) {
       for (int k = -1; k <= 2; k ++) {
         int x = END_SPAWN_X + i, y = END_SPAWN_Y + k, z = END_SPAWN_Z + j;
-        uint8_t block = k < 0 ? B_obsidian : B_air;
+        block_t block = k < 0 ? B_obsidian : B_air;
         if (getBlockAt(x, y, z) != block) storeBlockChange(x, y, z, block);
       }
     }
@@ -184,6 +255,9 @@ static uint8_t isSavedPlayer (PlayerData *player) {
   return false;
 }
 
+// For a world saved before players had dimensions of their own, whose
+// group switch was interrupted (initSerializer): puts every saved player
+// at current_dimension's arrival point, spread around it.
 __attribute__((noinline)) void placeAllPlayersAtArrival () {
   // The arrival point and the free spots around it, so players don't all
   // stand in one place. Once they run out, players share them.
@@ -208,116 +282,83 @@ __attribute__((noinline)) void placeAllPlayersAtArrival () {
     player->y = anchor->y;
     player->z = anchor->z + dz;
     player->grounded_y = anchor->y;
+    player_dimension[i] = current_dimension;
   }
 }
 
-// Spawns every player's entity for everyone else in the play state. Players
-// still loading in show up when they're done (handlePlayerJoin). Not inlined:
-// sc_spawnEntityPlayer takes a whole PlayerData copy on the stack.
-__attribute__((noinline)) static void showPlayersToEachOther () {
-  for (int i = 0; i < MAX_PLAYERS; i ++) {
-    if (!isInPlayState(player_data[i].client_fd)) continue;
-    for (int j = 0; j < MAX_PLAYERS; j ++) {
-      if (j == i || !isInPlayState(player_data[j].client_fd)) continue;
-      if (player_data[j].flags & 0x20) continue;
-      sc_spawnEntityPlayer(player_data[i].client_fd, player_data[j]);
-    }
-  }
-}
+int switchDimension (PlayerData *player, uint8_t target, int x, int y, int z) {
 
-int switchDimension (uint8_t target, int x, int y, int z, PlayerData *leader) {
+  int p = player - player_data;
+  uint8_t from = player_dimension[p];
+  if (target >= DIMENSION_COUNT || target == from || p < 0 || p >= MAX_PLAYERS) return 1;
+  printf("Switching from dimension %d to %d (%.16s)\n", from, target, player->name);
 
-  if (target >= DIMENSION_COUNT || target == current_dimension) return 1;
-  uint8_t from = current_dimension;
-  printf("Switching from dimension %d to %d\n", from, target);
-
-  // Remember where the group left the Overworld, to bring it back there
-  if (from == DIM_overworld && leader != NULL) {
-    dimension_anchor[DIM_overworld] = (DimensionAnchor){ leader->x, leader->z, leader->y, true };
+  // Leaving: an open chest or furnace closes (the client closes its screen
+  // on the Respawn), they get out of bed, and the others there stop seeing
+  // them, their pearls in flight and their bow
+  setDimension(from);
+  returnCraftingItems(player);
+  playerLeavesDimension(player);
+  // Remember where the Overworld was left, to come back there with !dim
+  if (from == DIM_overworld) {
+    dimension_anchor[DIM_overworld] = (DimensionAnchor){ player->x, player->z, player->y, true };
   }
 
-  // Open chests point into block_changes, which is about to hold another
-  // dimension's changes: close them (clients close theirs on the Respawn)
-  for (int i = 0; i < MAX_PLAYERS; i ++) {
-    if (!(player_data[i].flags & 0x80)) continue;
-    memset(player_data[i].craft_items, 0, sizeof(player_data[i].craft_items));
-    player_data[i].flags &= ~0x80;
-  }
-
-  // Swap block changes: the old dimension's are already on flash once its
-  // journal is committed; then load the new one's
-  saveDimensionBlocks();
-  for (int i = 0; i < MAX_BLOCK_CHANGES; i ++) block_changes[i].block = 0xFF;
-  block_changes_count = 0;
-  current_dimension = target;
-  loadDimensionBlocks();
-
-  // Where everyone arrives
+  // Arriving: the destination is loaded if nobody was there yet
+  setDimension(target);
+  player_dimension[p] = target;
   if (y == DIMENSION_FIND_Y) y = findArrivalY(&x, &z);
   if (y < 0) y = 0;
   if (y > 255) y = 255;
   if (target == DIM_the_end) restoreEndPlatform();
   dimension_anchor[target] = (DimensionAnchor){ (int16_t)x, (int16_t)z, (uint8_t)y, true };
-  // Anything carved above must be on flash before dim.bin points here
+  player->x = x;
+  player->y = y;
+  player->z = z;
+  player->grounded_y = y;
+  // Anything carved above must be on flash before dim.bin points here; if
+  // power is lost before the player data is saved, dim.bin finishes it
   syncJournal();
+  saveDimensionState(p);
 
-  // Note the switch before moving anyone. If power is lost from here on,
-  // the next boot finishes it (initSerializer).
-  writeDimensionState(from, target);
-
-  removeAllMobs();
-  placeAllPlayersAtArrival();
-
-  // Clients still logging in get the new dimension in their Login packet.
-  // Everyone in the play state gets a Respawn into it first...
-  for (int i = 0; i < MAX_PLAYERS; i ++) {
-    PlayerData *player = &player_data[i];
-    if (!isInPlayState(player->client_fd)) continue;
+  if (isInPlayState(player->client_fd)) {
     // Like vanilla, keep attributes and entity data (health) when changing
     // dimension, but not those of the dead or of someone just respawned
     uint8_t data_kept = 0x03;
     if (player->health == 0 || (player->flags & 0x02)) data_kept = 0;
-    // The dead come back to life on the way, with the group
+    // The dead come back to life on the way
     if (player->health == 0) {
-      short px = player->x, pz = player->z;
-      uint8_t py = player->y;
       respawnPlayer(player);
-      player->x = px; player->y = py; player->z = pz;
-      player->grounded_y = py;
+      player->x = x; player->y = y; player->z = z;
+      player->grounded_y = y;
       player->flags &= ~0x02;
     }
     sc_respawnDimension(player->client_fd, target, data_kept);
     // A new dimension forgets that the difficulty is locked
     sc_changeDifficulty(player->client_fd, difficulty);
+    // The new dimension's block changes, for the VM terrain proxy
+    sc_terrainSync(player->client_fd);
+    // Position, inventory, health, time and chunks...
+    spawnPlayer(player);
+    // ...and who and what is there, as a new dimension starts with no
+    // entities (the others see this player once it has loaded in)
+    sendDimensionEntitiesTo(player);
   }
-  // ...then their position, inventory, health, time and chunks...
-  for (int i = 0; i < MAX_PLAYERS; i ++) {
-    if (!isInPlayState(player_data[i].client_fd)) continue;
-    spawnPlayer(&player_data[i]);
-  }
-  // ...and the other players, as a new dimension starts with no entities
-  showPlayersToEachOther();
 
-  // Positions first, then the dimension: the switch is complete
+  // Position first, then dim.bin without the trip: the switch is complete
   writePlayerDataToDisk();
-  writeDimensionState(target, target);
-
+  saveDimensionState(-1);
   return 0;
 
 }
 
-// Chat message about the dimension, to one player or (client_fd -1) everyone
-// in the play state. Not inlined, to keep its buffer off the stack while a
-// switch sends chunks.
-__attribute__((noinline)) static void dimensionMessage (int client_fd, const char *format, const char *name, uint8_t dimension) {
+// Chat message about the dimension, to one player. Not inlined, to keep its
+// buffer off the stack while a switch sends chunks.
+__attribute__((noinline)) static void dimensionMessage (int client_fd, const char *format, uint8_t dimension) {
   char message[64];
-  int length = snprintf(message, sizeof(message), format, name, dimensionTitle(dimension));
+  int length = snprintf(message, sizeof(message), format, dimensionTitle(dimension));
   if (length >= (int)sizeof(message)) length = sizeof(message) - 1;
-  for (int i = 0; i < MAX_PLAYERS; i ++) {
-    if (!isInPlayState(player_data[i].client_fd)) continue;
-    if (client_fd != -1 && player_data[i].client_fd != client_fd) continue;
-    sc_systemChat(player_data[i].client_fd, message, length);
-  }
+  sc_systemChat(client_fd, message, length);
 }
 
 void handleDimensionCommand (PlayerData *player, const char *args) {
@@ -337,15 +378,16 @@ void handleDimensionCommand (PlayerData *player, const char *args) {
     sc_systemChat(player->client_fd, (char *)usage, sizeof(usage) - 1);
     return;
   }
-  if (target == current_dimension) {
-    dimensionMessage(player->client_fd, "§7%sEveryone is already in %s", "", target);
+  if (target == player_dimension[player - player_data]) {
+    dimensionMessage(player->client_fd, "§7You are already in %s", target);
     return;
   }
 
   int x, y, z;
+  int client_fd = player->client_fd;
   getDefaultArrival(target, player->x, player->y, player->z, &x, &y, &z);
-  if (switchDimension(target, x, y, z, player)) return;
-  dimensionMessage(-1, "§7%s took everyone to %s", player->name, target);
+  if (switchDimension(player, target, x, y, z)) return;
+  dimensionMessage(client_fd, "§7Took you to %s", target);
 
 }
 
@@ -359,7 +401,7 @@ __attribute__((weak)) uint16_t getNetherAirSections (int x, int z) {
   return 0xFF00; // nothing above the roof
 }
 
-__attribute__((weak)) uint8_t getNetherTerrainAt (int x, int y, int z) {
+__attribute__((weak)) block_t getNetherTerrainAt (int x, int y, int z) {
   if (y <= 0) return B_bedrock;
   if (y <= 10) return B_lava;
   if (y <= 32) return B_netherrack;

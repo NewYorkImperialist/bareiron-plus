@@ -11,19 +11,22 @@
 #include "serialize.h"
 #include "dimension.h"
 #include "worldgen_nether.h"
+#include "mobs.h"
 #include "portal.h"
+#include "explosion.h"
+#include "blockstore.h"
 
 /*
  * Getting to the Nether, the vanilla way: gravel gives flint (worldgen.c),
  * flint and steel lights fire, buckets carry water and lava, water makes
  * obsidian out of lava sources, and fire in an obsidian frame lights a
- * portal. Standing in it for PORTAL_TRAVEL_SECONDS takes everyone to the
- * other dimension (switchDimension), into the nearest portal there, or a
- * new one built like vanilla's.
+ * portal. Standing in it for PORTAL_TRAVEL_SECONDS takes that player to
+ * the other dimension (switchDimension), into the nearest portal there, or
+ * a new one built like vanilla's. Nobody else moves.
  *
  * Portal blocks only ever come from lighting a frame, so they're always
  * block changes: once the destination's changes are loaded (during the
- * switch), its portals are found by going through block_changes.
+ * switch), its portals are found by going through the block changes.
  */
 
 // Level events (sounds and particles the client plays by itself)
@@ -39,8 +42,9 @@
 /*
  * Per player (by player_data slot): ticks spent in a portal (bits 0-6), and
  * PORTAL_MUST_LEAVE: portals don't work for them until they're seen outside
- * of one. Set for everyone at boot and after any dimension change (arrivals
- * are in a portal), and for the dead (respawns are where the group arrived).
+ * of one. Set for everyone at boot, for a player after their dimension
+ * changes (arrivals are in a portal), and for the dead (respawns are where
+ * someone arrived).
  */
 #define PORTAL_MUST_LEAVE 0x80
 static uint8_t portal_state[MAX_PLAYERS] = { [0 ... MAX_PLAYERS - 1] = PORTAL_MUST_LEAVE };
@@ -62,42 +66,42 @@ static struct {
   uint8_t tick;             // Low byte of server_ticks then
 } use_on = { .client_fd = -1 };
 
-static uint32_t last_tick = 0xFFFFFFFF;  // server_ticks of the last world update
-static uint8_t known_dimension = 0xFF;   // current_dimension as of then
+// The dimension each player was in at their last portal tick
+static uint8_t portal_dim[MAX_PLAYERS];
 
 // Block offsets by face (Use Item On order: down, up, north, south, west, east)
 static const int8_t face_step[6][3] = {
   { 0, -1, 0 }, { 0, 1, 0 }, { 0, 0, -1 }, { 0, 0, 1 }, { -1, 0, 0 }, { 1, 0, 0 }
 };
 
-static uint8_t isPortalBlock (uint8_t block) {
+static uint8_t isPortalBlock (block_t block) {
   return block == B_nether_portal || block == B_nether_portal_z;
 }
 
-static uint8_t isWaterBlock (uint8_t block) {
+static uint8_t isWaterBlock (block_t block) {
   return block >= B_water && block < B_water + 8;
 }
 
-static uint8_t isLavaBlock (uint8_t block) {
-  return block >= B_lava && block < B_lava + 4;
+static uint8_t isLavaBlock (block_t block) {
+  return isLavaId(block);
 }
 
 // getBlockAt within the build height: block changes only hold Y 0 to 255
-static uint8_t blockAt (int x, int y, int z) {
+static block_t blockAt (int x, int y, int z) {
   if (y < 0) return B_bedrock;
   if (y > 255) return B_air;
   return getBlockAt(x, y, z);
 }
 
 // Changes a block (telling everyone) unless it's already that block
-static void setBlock (int x, int y, int z, uint8_t block) {
+static void setBlock (int x, int y, int z, block_t block) {
   if (y < 0 || y > 255 || blockAt(x, y, z) == block) return;
   makeBlockChange(x, y, z, block);
 }
 
 static void broadcastLevelEvent (int event, int x, int y, int z) {
   for (int i = 0; i < MAX_PLAYERS; i ++) {
-    if (!isInPlayState(player_data[i].client_fd)) continue;
+    if (!seesHere(i)) continue;
     sc_levelEvent(player_data[i].client_fd, event, x, y, z, 0);
   }
 }
@@ -111,7 +115,7 @@ static void broadcastLevelEvent (int event, int x, int y, int z) {
  */
 
 // Blocks a portal can be lit through
-static uint8_t isPortalEmpty (uint8_t block) {
+static uint8_t isPortalEmpty (block_t block) {
   return block == B_air || block == B_fire || block == B_soul_fire || isPortalBlock(block);
 }
 
@@ -119,7 +123,7 @@ static uint8_t isPortalEmpty (uint8_t block) {
 // the frame's side is, with obsidian under every block before it (0: none)
 static int distanceToFrameSide (int x, int y, int z, int dx, int dz) {
   for (int i = 0; i <= PORTAL_MAX_WIDTH; i ++) {
-    uint8_t block = blockAt(x + dx * i, y, z + dz * i);
+    block_t block = blockAt(x + dx * i, y, z + dz * i);
     if (!isPortalEmpty(block)) return block == B_obsidian ? i : 0;
     if (blockAt(x + dx * i, y - 1, z + dz * i) != B_obsidian) break;
   }
@@ -152,7 +156,7 @@ uint8_t findPortalFrame (int x, int y, int z, uint8_t axis, PortalFrame *frame) 
     if (blockAt(x + dx * width, y + height, z + dz * width) != B_obsidian) break;
     int j;
     for (j = 0; j < width; j ++) {
-      uint8_t block = blockAt(x + dx * j, y + height, z + dz * j);
+      block_t block = blockAt(x + dx * j, y + height, z + dz * j);
       if (!isPortalEmpty(block)) break;
       if (isPortalBlock(block)) portal_blocks ++;
     }
@@ -177,7 +181,7 @@ uint8_t findPortalFrame (int x, int y, int z, uint8_t axis, PortalFrame *frame) 
 }
 
 static void fillPortal (const PortalFrame *frame) {
-  uint8_t block = frame->axis ? B_nether_portal_z : B_nether_portal;
+  block_t block = frame->axis ? B_nether_portal_z : B_nether_portal;
   for (int j = 0; j < frame->width; j ++) {
     for (int i = 0; i < frame->height; i ++) {
       makeBlockChange(frame->x + (frame->axis ? 0 : j), frame->y + i, frame->z + (frame->axis ? j : 0), block);
@@ -207,7 +211,7 @@ uint8_t lightPortal (int x, int y, int z) {
 // are filled as rectangles, so it's the rectangle of matching portal blocks
 // through x, y, z (with a block missing from it, the other neighbors of the
 // gap clear the rest).
-static void clearPortal (int x, int y, int z, uint8_t block) {
+static void clearPortal (int x, int y, int z, block_t block) {
   int ax = block == B_nether_portal, az = !ax;
   int lo = 0, hi = 0, bottom = 0, top = 0;
   while (lo > -PORTAL_MAX_WIDTH && blockAt(x + ax * (lo - 1), y, z + az * (lo - 1)) == block) lo --;
@@ -222,13 +226,13 @@ static void clearPortal (int x, int y, int z, uint8_t block) {
   }
 }
 
-void portalBlockBroken (short x, uint8_t y, short z, uint8_t block) {
+void portalBlockBroken (short x, uint8_t y, short z, block_t block) {
   if (block != B_obsidian && !isPortalBlock(block)) return;
   // Like vanilla, a portal block notices changes above, below and along its
   // own axis (not in front or behind), and goes out if its frame broke
   for (int i = 0; i < 6; i ++) {
     int nx = x + face_step[i][0], ny = y + face_step[i][1], nz = z + face_step[i][2];
-    uint8_t neighbor = blockAt(nx, ny, nz);
+    block_t neighbor = blockAt(nx, ny, nz);
     if (!isPortalBlock(neighbor)) continue;
     if (neighbor == B_nether_portal ? face_step[i][2] != 0 : face_step[i][0] != 0) continue;
     clearPortal(nx, ny, nz, neighbor);
@@ -271,7 +275,7 @@ static void trackFire (short x, uint8_t y, short z) {
 // (1 in 64 per use) instead of keeping a durability count. Mining with it
 // doesn't wear it (vanilla), so this isn't in bumpToolDurability.
 static void wearFlintAndSteel (PlayerData *player) {
-  if (fast_rand() >= 67108864) return;
+  if (!tools_break || fast_rand() >= 67108864) return;
   player->inventory_items[player->hotbar] = 0;
   player->inventory_count[player->hotbar] = 0;
   sc_entityEvent(player->client_fd, player->client_fd, 47);
@@ -281,6 +285,11 @@ static void wearFlintAndSteel (PlayerData *player) {
 void useFlintAndSteel (PlayerData *player, short x, short y, short z, uint8_t face) {
 
   if (face > 5) return;
+  // TNT lights instead (vanilla TntBlock): a primed TNT entity, 4 s fuse
+  if (y >= 0 && y <= 255 && blockAt(x, y, z) == B_tnt) {
+    if (primeTnt(x, y, z, TNT_FUSE_TICKS, player)) wearFlintAndSteel(player);
+    return;
+  }
   int fx = x + face_step[face][0], fy = y + face_step[face][1], fz = z + face_step[face][2];
   if (fy < 0 || fy > 255) return;
 
@@ -294,11 +303,16 @@ void useFlintAndSteel (PlayerData *player, short x, short y, short z, uint8_t fa
   }
 
   // Elsewhere it needs something solid to burn on
-  uint8_t below = blockAt(fx, fy - 1, fz);
+  block_t below = blockAt(fx, fy - 1, fz);
   if (isPassableBlock(below)) return;
 
-  uint8_t fire = (below == B_soul_sand || below == B_soul_soil) ? B_soul_fire : B_fire;
+  block_t fire = (below == B_soul_sand || below == B_soul_soil) ? B_soul_fire : B_fire;
   if (makeBlockChange(fx, fy, fz, fire)) return;
+  // TNT next to the fire catches (vanilla: when the fire burns into it)
+  for (int k = 0; k < 6; k ++) {
+    int tx = fx + face_step[k][0], ty = fy + face_step[k][1], tz = fz + face_step[k][2];
+    if (ty >= 0 && ty <= 255 && blockAt(tx, ty, tz) == B_tnt) primeTnt(tx, ty, tz, TNT_FUSE_TICKS, player);
+  }
   if (fire == B_fire && below != B_netherrack && below != B_magma_block &&
       !(below == B_bedrock && current_dimension == DIM_the_end)) {
     trackFire(fx, fy, fz);
@@ -386,7 +400,7 @@ static uint8_t traceBucket (const float o[3], const float d[3], float reach, uin
   }
   int entered = -1;
   for (int steps = 0; steps < 32; steps ++) {
-    uint8_t block = blockAt(pos[0], pos[1], pos[2]);
+    block_t block = blockAt(pos[0], pos[1], pos[2]);
     uint8_t through;
     if (isWaterBlock(block) || isLavaBlock(block)) through = !(sources && (block == B_water || block == B_lava));
     else through = block == B_air || block == B_fire || block == B_soul_fire;
@@ -440,7 +454,7 @@ uint8_t useBucket (PlayerData *player, float yaw, float pitch, int sequence) {
   if (item == I_bucket) {
 
     if (!traceBucket(o, d, reach, true, hit)) goto sync;
-    uint8_t block = blockAt(hit[0], hit[1], hit[2]);
+    block_t block = blockAt(hit[0], hit[1], hit[2]);
     uint16_t filled = block == B_water ? I_water_bucket : (block == B_lava ? I_lava_bucket : 0);
     if (!filled) goto sync;
     // The filled bucket takes the place of the last empty one, or goes in
@@ -454,11 +468,7 @@ uint8_t useBucket (PlayerData *player, float yaw, float pitch, int sequence) {
     } else player->inventory_items[slot] = filled;
     #ifdef DO_FLUID_FLOW
     // Fluid around flows into the gap, or dries up without its source
-    checkFluidUpdate(hit[0], hit[1] + 1, hit[2], blockAt(hit[0], hit[1] + 1, hit[2]));
-    for (int i = 2; i < 6; i ++) {
-      int nx = hit[0] + face_step[i][0], nz = hit[2] + face_step[i][2];
-      checkFluidUpdate(nx, hit[1], nz, blockAt(nx, hit[1], nz));
-    }
+    updateFluidsAround(hit[0], hit[1], hit[2]);
     #endif
 
   } else {
@@ -472,10 +482,11 @@ uint8_t useBucket (PlayerData *player, float yaw, float pitch, int sequence) {
     if (item == I_water_bucket && current_dimension == DIM_the_nether) {
       // Water boils away in the Nether (the client shows the smoke itself)
     } else {
-      uint8_t fluid = item == I_water_bucket ? B_water : B_lava;
+      block_t fluid = item == I_water_bucket ? B_water : B_lava;
       if (makeBlockChange(x, y, z, fluid)) goto sync;
       #ifdef DO_FLUID_FLOW
-      checkFluidUpdate(x, y, z, fluid);
+      // It flows, and hardens lava it touches (or hardens itself)
+      updateFluidsAround(x, y, z);
       #endif
     }
     player->inventory_items[slot] = I_bucket;
@@ -490,57 +501,27 @@ sync:
 }
 
 /*
- * Lava and water, like vanilla: lava with water above it or beside it turns
- * into obsidian if it's a source, cobblestone if it's flowing; lava flowing
- * down into water turns the water into stone. The two never flow into each
- * other (isReplaceableFluid).
+ * Lava and water, like vanilla (LiquidBlock.shouldSpreadLiquid and
+ * LavaFluid.spreadTo): lava with water above it or beside it turns into
+ * obsidian if it's a source, cobblestone if it's flowing; lava flowing down
+ * into water turns the water into stone. Callers update the fluid around
+ * (procedures.c).
  */
 
-static void hardenLava (short x, uint8_t y, short z, uint8_t lava) {
-  makeBlockChange(x, y, z, lava == B_lava ? B_obsidian : B_cobblestone);
-  broadcastLevelEvent(LEVEL_EVENT_LAVA_FIZZ, x, y, z);
-  #ifdef DO_FLUID_FLOW
-  // Flowing lava it fed dries up
-  for (int i = 2; i < 6; i ++) {
-    int nx = x + face_step[i][0], nz = z + face_step[i][2];
-    uint8_t block = blockAt(nx, y, nz);
-    if (isLavaBlock(block) && block != B_lava) checkFluidUpdate(nx, y, nz, block);
+uint8_t hardenLava (short x, uint8_t y, short z, block_t lava) {
+  uint8_t touched = isWaterBlock(blockAt(x, y + 1, z));
+  for (int i = 2; i < 6 && !touched; i ++) {
+    touched = isWaterBlock(blockAt(x + face_step[i][0], y, z + face_step[i][2]));
   }
-  #endif
+  if (!touched) return false;
+  if (makeBlockChange(x, y, z, lava == B_lava ? B_obsidian : B_cobblestone)) return false;
+  broadcastLevelEvent(LEVEL_EVENT_LAVA_FIZZ, x, y, z);
+  return true;
 }
 
-uint8_t fluidContact (short x, uint8_t y, short z, uint8_t fluid, uint8_t block) {
-
-  if (fluid == B_lava) {
-    uint8_t touched = isWaterBlock(blockAt(x, y + 1, z));
-    for (int i = 2; i < 6 && !touched; i ++) {
-      touched = isWaterBlock(blockAt(x + face_step[i][0], y, z + face_step[i][2]));
-    }
-    if (touched) {
-      hardenLava(x, y, z, block);
-      return true;
-    }
-    if (y > 0 && isWaterBlock(blockAt(x, y - 1, z))) {
-      makeBlockChange(x, y - 1, z, B_stone);
-      broadcastLevelEvent(LEVEL_EVENT_LAVA_FIZZ, x, y - 1, z);
-    }
-    return false;
-  }
-
-  // Water: lava beside or below hardens
-  for (int i = 0; i < 6; i ++) {
-    if (i == 1) continue; // Lava above flows into the water instead
-    int nx = x + face_step[i][0], ny = y + face_step[i][1], nz = z + face_step[i][2];
-    uint8_t neighbor = blockAt(nx, ny, nz);
-    if (isLavaBlock(neighbor)) hardenLava(nx, ny, nz, neighbor);
-  }
-  if (isLavaBlock(blockAt(x, y + 1, z))) {
-    makeBlockChange(x, y, z, B_stone);
-    broadcastLevelEvent(LEVEL_EVENT_LAVA_FIZZ, x, y, z);
-    return true;
-  }
-  return false;
-
+void lavaOntoWater (short x, uint8_t y, short z) {
+  if (makeBlockChange(x, y, z, B_stone)) return;
+  broadcastLevelEvent(LEVEL_EVENT_LAVA_FIZZ, x, y, z);
 }
 
 /*
@@ -556,22 +537,18 @@ uint8_t fluidContact (short x, uint8_t y, short z, uint8_t fluid, uint8_t block)
 // and Z, lowest first on ties (vanilla's portal search)
 static uint8_t findNearestPortal (int x, int y, int z, int radius, int *ox, int *oy, int *oz) {
   long best = -1;
-  for (int i = 0; i < block_changes_count; i ++) {
-    uint8_t block = block_changes[i].block;
-    if (block == 0xFF) continue;
-    #ifdef ALLOW_CHESTS
-    // Skip chest contents
-    if (block == B_chest) { i += 14; continue; }
-    #endif
-    if (!isPortalBlock(block)) continue;
-    int dx = block_changes[i].x - x, dy = block_changes[i].y - y, dz = block_changes[i].z - z;
+  for (int i = 0; i < block_changes_count; i += blockRecordLength(BC(i).block)) {
+    // (blockRecordLength skips chest contents)
+    const BlockChange *change = &BC(i);
+    if (change->block == B_NONE || !isPortalBlock(change->block)) continue;
+    int dx = change->x - x, dy = change->y - y, dz = change->z - z;
     if (dx > radius || dx < -radius || dz > radius || dz < -radius) continue;
     long distance = (long)dx * dx + (long)dy * dy + (long)dz * dz;
-    if (best >= 0 && (distance > best || (distance == best && block_changes[i].y >= *oy))) continue;
+    if (best >= 0 && (distance > best || (distance == best && change->y >= *oy))) continue;
     best = distance;
-    *ox = block_changes[i].x;
-    *oy = block_changes[i].y;
-    *oz = block_changes[i].z;
+    *ox = change->x;
+    *oy = change->y;
+    *oz = change->z;
   }
   return best >= 0;
 }
@@ -582,7 +559,7 @@ static uint8_t findNearestPortal (int x, int y, int z, int radius, int *ox, int 
 __attribute__((noinline))
 static void buildPortal (int x, int y, int z, uint8_t axis) {
   int ax = !axis, az = axis;
-  uint8_t portal = axis ? B_nether_portal_z : B_nether_portal;
+  block_t portal = axis ? B_nether_portal_z : B_nether_portal;
   for (int i = -1; i <= 2; i ++) {
     for (int j = -1; j <= 3; j ++) {
       uint8_t frame = i < 0 || i > 1 || j < 0 || j > 2;
@@ -600,13 +577,15 @@ static void buildPortal (int x, int y, int z, uint8_t axis) {
   syncJournal();
 }
 
-// Puts everyone at the (new) arrival point and tells the players in the game
+// Puts the traveler at the (new) arrival point
 __attribute__((noinline))
-static void movePlayersToArrival () {
-  placeAllPlayersAtArrival();
-  for (int i = 0; i < MAX_PLAYERS; i ++) {
-    PlayerData *player = &player_data[i];
-    if (!isInPlayState(player->client_fd)) continue;
+static void moveTravelerToArrival (PlayerData *player) {
+  DimensionAnchor *anchor = &dimension_anchor[current_dimension];
+  player->x = anchor->x;
+  player->y = anchor->y;
+  player->z = anchor->z;
+  player->grounded_y = anchor->y;
+  if (isInPlayState(player->client_fd)) {
     sc_synchronizePlayerPosition(player->client_fd, player->x + 0.5, player->y, player->z + 0.5,
       player->yaw * 180.0f / 127.0f, player->pitch * 90.0f / 127.0f);
     short cx = div_floor(player->x, 16), cz = div_floor(player->z, 16);
@@ -615,33 +594,19 @@ static void movePlayersToArrival () {
     }
   }
   writePlayerDataToDisk();
-  writeDimensionState(current_dimension, current_dimension);
-}
-
-// The portal sound, and who took everyone along
-__attribute__((noinline))
-static void announceTrip (PlayerData *leader) {
-  char message[64];
-  int length = snprintf(message, sizeof(message), "§7%.16s took everyone through the portal", leader->name);
-  if (length >= (int)sizeof(message)) length = sizeof(message) - 1;
-  for (int i = 0; i < MAX_PLAYERS; i ++) {
-    if (!isInPlayState(player_data[i].client_fd)) continue;
-    sc_levelEvent(player_data[i].client_fd, LEVEL_EVENT_PORTAL_TRAVEL, 0, 0, 0, 0);
-    sc_systemChat(player_data[i].client_fd, message, length);
-  }
 }
 
 // Ends the trip in the destination: into the nearest portal, or a new one
 __attribute__((noinline))
-static void arriveThroughPortal (int x, int y, int z, int radius, uint8_t axis) {
+static void arriveThroughPortal (PlayerData *player, int x, int y, int z, int radius, uint8_t axis) {
   DimensionAnchor *anchor = &dimension_anchor[current_dimension];
   int px, py, pz;
   if (findNearestPortal(x, y, z, radius, &px, &py, &pz)) {
     // Arrive at the bottom of its column
-    uint8_t block = blockAt(px, py, pz);
+    block_t block = blockAt(px, py, pz);
     for (int i = 0; i < PORTAL_MAX_HEIGHT && blockAt(px, py - 1, pz) == block; i ++) py --;
-    // Already standing in it (the usual case: the switch went to where the
-    // group arrived last time)?
+    // Already standing in it (the usual case: the switch went to where
+    // someone arrived last time)?
     if (
       blockAt(anchor->x, anchor->y, anchor->z) == block &&
       (block == B_nether_portal ? anchor->z == pz : anchor->x == px) &&
@@ -650,18 +615,19 @@ static void arriveThroughPortal (int x, int y, int z, int radius, uint8_t axis) 
     ) return;
     *anchor = (DimensionAnchor){ (int16_t)px, (int16_t)pz, (uint8_t)py, true };
   } else {
-    // Build one around the spot where everyone arrived. Players next to it
-    // may now be in its frame: they all get placed again.
+    // Build one around the spot where they arrived; they may now be in its
+    // frame, so they get placed again
     buildPortal(anchor->x, anchor->y, anchor->z, axis);
   }
-  movePlayersToArrival();
+  moveTravelerToArrival(player);
+  saveDimensionState(-1);
 }
 
 int travelThroughPortal (PlayerData *leader) {
 
   // Portals only connect the Overworld and the Nether
   if (current_dimension == DIM_the_end) return 1;
-  uint8_t portal = getBlockAt(leader->x, leader->y, leader->z);
+  block_t portal = getBlockAt(leader->x, leader->y, leader->z);
   if (!isPortalBlock(portal)) return 1;
   uint8_t target = current_dimension == DIM_overworld ? DIM_the_nether : DIM_overworld;
 
@@ -682,7 +648,11 @@ int travelThroughPortal (PlayerData *leader) {
     radius = PORTAL_SEARCH_OVERWORLD;
   }
 
-  // Where to switch to: where the group arrived last time, if it's close
+  // The destination's block changes (it's loaded if nobody is there yet),
+  // to look for where to arrive; then back, to leave from here
+  uint8_t from = current_dimension;
+  setDimension(target);
+  // Where to switch to: where someone arrived last time, if it's close
   DimensionAnchor *anchor = &dimension_anchor[target];
   int sx = x, sy = DIMENSION_FIND_Y, sz = z;
   if (anchor->set && abs(anchor->x - x) <= radius && abs(anchor->z - z) <= radius) {
@@ -698,29 +668,23 @@ int travelThroughPortal (PlayerData *leader) {
     sz = z;
     sy = y < 70 ? 70 : (y > 118 ? 118 : y);
   }
+  setDimension(from);
 
   printf("%.16s used a portal to dimension %d (target %d %d %d)\n", leader->name, target, x, y, z);
-  if (switchDimension(target, sx, sy, sz, leader)) return 1;
+  if (switchDimension(leader, target, sx, sy, sz)) return 1;
 
-  arriveThroughPortal(x, y, z, radius, portal == B_nether_portal_z);
+  arriveThroughPortal(leader, x, y, z, radius, portal == B_nether_portal_z);
 
-  // Everyone arrived in or next to a portal: it doesn't work for them
-  // until they step out
-  memset(portal_state, PORTAL_MUST_LEAVE, sizeof(portal_state));
-  known_dimension = current_dimension;
-  announceTrip(leader);
+  // They arrived in or next to a portal: it doesn't work for them until
+  // they step out
+  portal_state[leader - player_data] = PORTAL_MUST_LEAVE;
+  portal_dim[leader - player_data] = target;
+  if (isInPlayState(leader->client_fd)) sc_levelEvent(leader->client_fd, LEVEL_EVENT_PORTAL_TRAVEL, 0, 0, 0, 0);
   return 0;
 
 }
 
-// Once per server tick, for the whole world
-static void tickWorld () {
-  // A dimension change (also with !dim) puts everyone somewhere new, maybe
-  // in a portal: nobody's portal works until they step out
-  if (known_dimension != current_dimension) {
-    if (known_dimension != 0xFF) memset(portal_state, PORTAL_MUST_LEAVE, sizeof(portal_state));
-    known_dimension = current_dimension;
-  }
+void tickFires () {
   // Fires burn down, once per second
   if (server_ticks % (uint32_t)TICKS_PER_SECOND != 0) return;
   for (int i = 0; i < FIRE_SLOTS; i ++) {
@@ -732,16 +696,18 @@ static void tickWorld () {
 
 uint8_t tickPlayerPortal (PlayerData *player) {
 
-  if (last_tick != server_ticks) {
-    last_tick = server_ticks;
-    tickWorld();
+  int p = player - player_data;
+  block_t feet = getBlockAt(player->x, player->y, player->z);
+
+  // Their dimension changed some other way (!dim, a death, the credits):
+  // they may be standing in a portal
+  if (portal_dim[p] != player_dimension[p]) {
+    portal_dim[p] = player_dimension[p];
+    portal_state[p] = PORTAL_MUST_LEAVE;
   }
 
-  int p = player - player_data;
-  uint8_t feet = getBlockAt(player->x, player->y, player->z);
-
   if (player->health == 0) {
-    // The dead come back where the group arrived, which may be a portal
+    // The dead come back where someone arrived, which may be a portal
     portal_state[p] = PORTAL_MUST_LEAVE;
   } else if (!isPortalBlock(feet)) {
     // Out of portals: they work again, and time spent in one wears off
@@ -753,13 +719,16 @@ uint8_t tickPlayerPortal (PlayerData *player) {
     if (portal_state[p] >= PORTAL_TRAVEL_TICKS) {
       if (travelThroughPortal(player) == 0) return true;
       portal_state[p] = 0;
+      // (travelThroughPortal leaves current_dimension as it found it)
     }
   }
 
   // Burning in fire, once per second (vanilla: 1 health point every half
-  // second, 2 in soul fire)
+  // second, 2 in soul fire). It sets the player on fire for 8 seconds
+  // (vanilla BaseFireBlock), renewed while they stand in it.
   if (server_ticks % (uint32_t)TICKS_PER_SECOND == 0 && (feet == B_fire || feet == B_soul_fire)) {
     hurtEntity(player->client_fd, -1, D_in_fire, feet == B_soul_fire ? 4 : 2);
+    if (player->health != 0 && player->client_fd != -1) setPlayerOnFire(player, 8);
   }
 
   return player->client_fd == -1;

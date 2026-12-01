@@ -51,7 +51,7 @@ uint8_t lightPortal (int x, int y, int z);
 
 // A block was broken at x, y, z (it was `block`). If it was part of a
 // portal's frame or the portal itself, the portal goes out.
-void portalBlockBroken (short x, uint8_t y, short z, uint8_t block);
+void portalBlockBroken (short x, uint8_t y, short z, block_t block);
 
 // Use Item On with flint and steel: lights a fire or a portal on the
 // clicked face of x, y, z
@@ -66,20 +66,22 @@ void noteUseItemOn (PlayerData *player, int x, int y, int z, uint8_t face, float
 // 1; otherwise returns 0.
 uint8_t useBucket (PlayerData *player, float yaw, float pitch, int sequence);
 
-// Lava and water meeting at x, y, z, where `block` of `fluid` (B_water or
-// B_lava) is: lava touched by water from above or the side turns into
-// obsidian (a source) or cobblestone, lava flowing down into water turns
-// the water into stone. Returns 1 if the block at x, y, z itself changed.
-uint8_t fluidContact (short x, uint8_t y, short z, uint8_t fluid, uint8_t block);
+// Lava `lava` at x, y, z with water above or beside it turns into obsidian
+// (a source) or cobblestone. Returns 1 if it did.
+uint8_t hardenLava (short x, uint8_t y, short z, block_t lava);
+// Lava flowing down into the water at x, y, z: the water turns into stone
+void lavaOntoWater (short x, uint8_t y, short z);
 
-// Every server tick, for each player in the game: the portal timer and
-// trips, burning in fire, and fire burning out. Returns 1 if the rest of
-// this tick's work for the player should be skipped (the group changed
-// dimension, or the player was disconnected).
+// Every server tick, for each player in the game (in their dimension): the
+// portal timer and trips, and burning in fire. Returns 1 if the rest of
+// this tick's work for the player should be skipped (they went through a
+// portal, or were disconnected).
 uint8_t tickPlayerPortal (PlayerData *player);
+// Once per server tick per loaded dimension: current_dimension's fires burn out
+void tickFires ();
 
-// Takes everyone through the portal `leader` stands in, if any. Returns 0 if
-// the group changed dimension.
+// Takes a player through the portal they stand in, if any (nobody else
+// moves). Returns 0 if they changed dimension.
 int travelThroughPortal (PlayerData *leader);
 
 #endif

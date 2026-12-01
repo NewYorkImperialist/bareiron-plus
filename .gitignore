@@ -11,3 +11,14 @@ include/secrets.h
 .pio
 managed_components
 sdkconfig.esp32dev
+
+# Owner's deploy tooling, world backups and release builds (VM address, keys, saves)
+bareiron-tools/
+bareiron-backups/
+
+# Build artifacts
+__pycache__/
+*.dylib
+*.so
+*.elf
+src/*.pre-*
