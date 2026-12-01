@@ -1,0 +1,8 @@
+# Runtime state written by the scripts (kept local)
+releases/
+serial.log
+*.log
+alerts.out
+.alert-state
+.maintenance
+crashes/
